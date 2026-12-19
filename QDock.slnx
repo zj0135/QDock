@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/QDock.Api/QDock.Api.csproj" />
+    <Project Path="src/QDock.Core/QDock.Core.csproj" />
+    <Project Path="src/QDock.Runtime/QDock.Runtime.csproj" />
+    <Project Path="src/QDock.Worker/QDock.Worker.csproj" />
+  </Folder>
+</Solution>

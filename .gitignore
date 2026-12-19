@@ -1,0 +1,23 @@
+# ===== Local docs & tooling (repository keeps source code only) =====
+/docs/
+/AGENTS.md
+/.workbuddy-ai/
+
+# ===== .NET build outputs =====
+bin/
+obj/
+*.user
+*.suo
+*.cache
+.vs/
+
+# ===== Frontend dependencies & build outputs =====
+node_modules/
+web/dist/
+dist/
+
+# ===== IDE / OS =====
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
