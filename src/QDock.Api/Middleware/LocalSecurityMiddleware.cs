@@ -13,7 +13,10 @@ public sealed class LocalSecurityMiddleware(RequestDelegate next, IOptions<QDock
     public async Task InvokeAsync(HttpContext context)
     {
         var path = context.Request.Path;
-        var isProtectedPath = path.StartsWithSegments("/api") || path.StartsWithSegments("/ws");
+        var isProtectedPath =
+            path.StartsWithSegments("/api") ||
+            path.StartsWithSegments("/ws") ||
+            path.StartsWithSegments("/hubs");
         if (!isProtectedPath)
         {
             await next(context);
@@ -36,8 +39,26 @@ public sealed class LocalSecurityMiddleware(RequestDelegate next, IOptions<QDock
         if (!string.IsNullOrWhiteSpace(_options.SessionToken) &&
             !path.Equals("/api/health", StringComparison.OrdinalIgnoreCase))
         {
-            var provided = context.Request.Headers["X-QDock-Token"].FirstOrDefault()
-                ?? context.Request.Query["token"].FirstOrDefault();
+            // SignalR JS 客户端通过 accessTokenFactory 在 WebSocket 上附加 access_token 查询参数，
+            // 在 HTTP 协商请求上使用 Authorization: Bearer；同时保留 X-QDock-Token 与 token 查询参数。
+            var provided = context.Request.Headers["X-QDock-Token"].FirstOrDefault();
+            if (string.IsNullOrWhiteSpace(provided))
+            {
+                provided = context.Request.Query["token"].FirstOrDefault();
+            }
+            if (string.IsNullOrWhiteSpace(provided))
+            {
+                provided = context.Request.Query["access_token"].FirstOrDefault();
+            }
+            if (string.IsNullOrWhiteSpace(provided))
+            {
+                var authorization = context.Request.Headers.Authorization.FirstOrDefault();
+                if (authorization is not null &&
+                    authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                {
+                    provided = authorization["Bearer ".Length..].Trim();
+                }
+            }
 
             if (!FixedTimeEquals(provided, _options.SessionToken))
             {

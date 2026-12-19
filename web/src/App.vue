@@ -1,14 +1,29 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import type { HubConnection } from '@microsoft/signalr'
 import { api } from './api'
+import { createWorkspaceConnection } from './realtime'
 import TerminalPane from './components/TerminalPane.vue'
 import {
   statusLabel,
+  type BuildLogReceivedEvent,
   type HealthResponse,
+  type HostMetricsUpdatedEvent,
   type ImageTemplate,
   type InstanceItem,
+  type InstanceStatusChangedEvent,
+  type TemplatePullAcceptedResponse,
+  type TemplatePullProgressEvent,
+  type TemplatePullStatus,
   type TemplateStatusResponse
 } from './types'
+
+interface PullUiState {
+  status: TemplatePullStatus
+  progress: number
+  message?: string | null
+  error?: string | null
+}
 
 const health = ref<HealthResponse | null>(null)
 const templates = ref<ImageTemplate[]>([])
@@ -24,9 +39,15 @@ const activeInstanceId = ref<string | null>(null)
 const sidebarOpen = ref(true)
 const creating = ref(false)
 const loading = ref(false)
-const pullingTemplateId = ref<string | null>(null)
 const templateStatus = ref<Record<string, TemplateStatusResponse>>({})
+const pullStates = ref<Record<string, PullUiState>>({})
+const busyInstanceIds = ref<Record<string, boolean>>({})
 const errorMessage = ref<string | null>(null)
+
+const pullPollTimers = new Map<string, number>()
+let hubConnection: HubConnection | null = null
+let disposed = false
+let instancesRefreshPending = false
 
 const availableArchs = computed(() => {
   const set = new Set(templates.value.filter((t) => t.mode === 0).map((t) => t.arch))
@@ -45,7 +66,36 @@ const selectedTemplateStatus = computed(() =>
   selectedTemplateId.value ? templateStatus.value[selectedTemplateId.value] ?? null : null
 )
 
-const isPulling = computed(() => pullingTemplateId.value !== null)
+const selectedPullState = computed(() =>
+  selectedTemplateId.value ? pullStates.value[selectedTemplateId.value] ?? null : null
+)
+
+const selectedPulling = computed(() => selectedPullState.value?.status === 'pulling')
+const isPulling = computed(() => selectedPulling.value)
+
+const selectedTemplateStatusText = computed(() => {
+  const status = selectedTemplateStatus.value
+  const pull = selectedPullState.value
+  if (pull?.status === 'pulling') {
+    const percent = pull.progress > 0 ? ` ${Math.round(pull.progress)}%` : ''
+    const detail = pull.message ? ` · ${pull.message}` : ''
+    return `拉取中${percent}${detail}`
+  }
+  if (status?.error) return '镜像状态检查失败'
+  if (status?.ready) return '镜像已就绪'
+  if (pull?.status === 'failed') {
+    return `拉取失败：${pull.error || pull.message || '未知错误'}`
+  }
+  return '本地尚未拉取镜像'
+})
+
+const selectedTemplateDotClass = computed(() => {
+  const pull = selectedPullState.value
+  if (pull?.status === 'pulling') return 'bg-amber-400 animate-pulse'
+  if (selectedTemplateStatus.value?.ready) return 'bg-emerald-400'
+  if (pull?.status === 'failed') return 'bg-rose-400'
+  return 'bg-amber-400'
+})
 
 const activeInstance = computed(
   () => instances.value.find((i) => i.id === activeInstanceId.value) ?? null
@@ -55,10 +105,96 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms))
+
+function startPullPolling(id: string) {
+  if (pullPollTimers.has(id)) return
+  const timer = window.setInterval(() => {
+    void pollPullStatus(id)
+  }, 1500)
+  pullPollTimers.set(id, timer)
+}
+
+function stopPullPolling(id: string) {
+  const timer = pullPollTimers.get(id)
+  if (timer !== undefined) {
+    window.clearInterval(timer)
+    pullPollTimers.delete(id)
+  }
+}
+
+async function pollPullStatus(id: string) {
+  try {
+    const status = await api.getTemplateStatus(id)
+    applyTemplateStatus(id, status)
+    if (status.pullStatus !== 'pulling') {
+      stopPullPolling(id)
+    }
+  } catch {
+    // 轮询失败时保留当前状态，等待下一轮或 SignalR 事件
+  }
+}
+
+function applyPullSnapshot(
+  id: string,
+  snapshot: {
+    status: TemplatePullStatus
+    progress?: number
+    message?: string | null
+    error?: string | null
+  }
+) {
+  pullStates.value = {
+    ...pullStates.value,
+    [id]: {
+      status: snapshot.status,
+      progress: snapshot.progress ?? 0,
+      message: snapshot.message ?? null,
+      error: snapshot.error ?? (snapshot.status === 'failed' ? snapshot.message ?? null : null)
+    }
+  }
+  if (snapshot.status === 'pulling') {
+    startPullPolling(id)
+  } else {
+    stopPullPolling(id)
+  }
+}
+
+function applyPullAccepted(id: string, accepted: TemplatePullAcceptedResponse) {
+  applyPullSnapshot(id, {
+    status: accepted.status,
+    progress: accepted.progress,
+    message: accepted.message,
+    error: accepted.error
+  })
+}
+
+function applyTemplateStatus(id: string, status: TemplateStatusResponse) {
+  templateStatus.value = { ...templateStatus.value, [id]: status }
+  const pullStatus = status.pullStatus ?? 'idle'
+  const current = pullStates.value[id]
+  if (pullStatus !== 'idle' || current?.status === 'pulling') {
+    pullStates.value = {
+      ...pullStates.value,
+      [id]: {
+        status: pullStatus,
+        progress: status.pullProgress ?? 0,
+        message: status.pullMessage ?? null,
+        error: status.pullError ?? null
+      }
+    }
+  }
+  if (pullStatus === 'pulling') {
+    startPullPolling(id)
+  } else {
+    stopPullPolling(id)
+  }
+}
+
 async function refreshTemplateStatus(id: string) {
   try {
     const status = await api.getTemplateStatus(id)
-    templateStatus.value = { ...templateStatus.value, [id]: status }
+    applyTemplateStatus(id, status)
   } catch (err) {
     templateStatus.value = {
       ...templateStatus.value,
@@ -70,6 +206,35 @@ async function refreshTemplateStatus(id: string) {
         error: errorText(err)
       }
     }
+  }
+}
+
+function upsertInstance(item: InstanceItem) {
+  const idx = instances.value.findIndex((i) => i.id === item.id)
+  if (idx >= 0) {
+    instances.value[idx] = item
+  } else {
+    instances.value.unshift(item)
+  }
+}
+
+function canDestroyStatus(status: InstanceItem['status']): boolean {
+  return status === 3 || status === 5 || status === 7
+}
+
+async function refreshInstances() {
+  if (instancesRefreshPending) return
+  instancesRefreshPending = true
+  try {
+    const insts = await api.getInstances()
+    instances.value = insts
+    if (activeInstanceId.value && !insts.some((i) => i.id === activeInstanceId.value)) {
+      activeInstanceId.value = null
+    }
+  } catch {
+    // 保持现有列表，等待下次刷新或 SignalR 事件
+  } finally {
+    instancesRefreshPending = false
   }
 }
 
@@ -119,16 +284,16 @@ function selectTemplate(tpl: ImageTemplate) {
 }
 
 async function handlePullTemplate(id: string) {
-  if (pullingTemplateId.value) return
-  pullingTemplateId.value = id
   errorMessage.value = null
   try {
-    await api.pullTemplateImage(id)
+    const accepted = await api.pullTemplateImage(id)
+    applyPullAccepted(id, accepted)
+    if (accepted.status !== 'pulling') {
+      await refreshTemplateStatus(id)
+    }
   } catch (err) {
     errorMessage.value = errorText(err)
-  } finally {
     await refreshTemplateStatus(id)
-    pullingTemplateId.value = null
   }
 }
 
@@ -136,6 +301,43 @@ function handlePullSelectedTemplate() {
   if (selectedTemplateId.value) {
     void handlePullTemplate(selectedTemplateId.value)
   }
+}
+
+async function ensureTemplateReady(templateId: string): Promise<void> {
+  let status = await api.getTemplateStatus(templateId)
+  applyTemplateStatus(templateId, status)
+  if (status.ready) return
+
+  if (status.pullStatus !== 'pulling') {
+    const accepted = await api.pullTemplateImage(templateId)
+    applyPullAccepted(templateId, accepted)
+    if (accepted.status === 'failed') {
+      throw new Error(accepted.error || accepted.message || '镜像拉取失败')
+    }
+  }
+
+  const deadline = Date.now() + 10 * 60 * 1000
+  while (!disposed && Date.now() < deadline) {
+    await sleep(800)
+    if (disposed) return
+    status = await api.getTemplateStatus(templateId)
+    applyTemplateStatus(templateId, status)
+    if (status.ready) return
+    if (status.pullStatus === 'failed') {
+      throw new Error(status.pullError || status.pullMessage || '镜像拉取失败')
+    }
+    if (status.pullStatus === 'idle' || status.pullStatus === 'succeeded') {
+      // 后台任务丢失（如服务重启）或状态不一致时重新触发拉取
+      const accepted = await api.pullTemplateImage(templateId)
+      applyPullAccepted(templateId, accepted)
+      if (accepted.status === 'failed') {
+        throw new Error(accepted.error || accepted.message || '镜像拉取失败')
+      }
+    }
+  }
+
+  if (disposed) return
+  throw new Error('等待镜像拉取超时，请稍后重试')
 }
 
 async function handleCreateInstance() {
@@ -156,13 +358,9 @@ async function handleCreateInstance() {
   creating.value = true
   errorMessage.value = null
   try {
-    const status = templateStatus.value[templateId]
-    if (!status || !status.ready) {
-      pullingTemplateId.value = templateId
-      await api.pullTemplateImage(templateId)
-      pullingTemplateId.value = null
-      await refreshTemplateStatus(templateId)
-    }
+    // 镜像未就绪时触发后台拉取并等待完成，避免同步阻塞与重复拉取
+    await ensureTemplateReady(templateId)
+    if (disposed) return
 
     const created = await api.createInstance({
       templateId,
@@ -170,47 +368,57 @@ async function handleCreateInstance() {
       memoryMb: memory,
       sourceHostPath: sourceHostPath.value.trim() || undefined
     })
-    instances.value.unshift(created)
+    upsertInstance(created)
     activeInstanceId.value = created.id
   } catch (err) {
+    if (disposed) return
     const message = errorText(err)
-    pullingTemplateId.value = null
     await refreshAll()
+    await refreshTemplateStatus(templateId)
     errorMessage.value = message
   } finally {
     creating.value = false
-    pullingTemplateId.value = null
   }
 }
 
 async function handleStart(id: string) {
+  if (busyInstanceIds.value[id]) return
+  busyInstanceIds.value = { ...busyInstanceIds.value, [id]: true }
   errorMessage.value = null
   try {
     const updated = await api.startInstance(id)
-    const idx = instances.value.findIndex((i) => i.id === id)
-    if (idx >= 0) instances.value[idx] = updated
+    upsertInstance(updated)
     activeInstanceId.value = id
   } catch (err) {
     const message = errorText(err)
     await refreshAll()
     errorMessage.value = message
+  } finally {
+    const { [id]: _, ...rest } = busyInstanceIds.value
+    busyInstanceIds.value = rest
   }
 }
 
 async function handleStop(id: string) {
+  if (busyInstanceIds.value[id]) return
+  busyInstanceIds.value = { ...busyInstanceIds.value, [id]: true }
   errorMessage.value = null
   try {
     const updated = await api.stopInstance(id)
-    const idx = instances.value.findIndex((i) => i.id === id)
-    if (idx >= 0) instances.value[idx] = updated
+    upsertInstance(updated)
   } catch (err) {
     const message = errorText(err)
     await refreshAll()
     errorMessage.value = message
+  } finally {
+    const { [id]: _, ...rest } = busyInstanceIds.value
+    busyInstanceIds.value = rest
   }
 }
 
 async function handleDestroy(id: string) {
+  if (busyInstanceIds.value[id]) return
+  busyInstanceIds.value = { ...busyInstanceIds.value, [id]: true }
   errorMessage.value = null
   try {
     await api.destroyInstance(id)
@@ -219,12 +427,119 @@ async function handleDestroy(id: string) {
       activeInstanceId.value = null
     }
   } catch (err) {
-    errorMessage.value = errorText(err)
+    const message = errorText(err)
+    await refreshInstances()
+    errorMessage.value = message
+  } finally {
+    const { [id]: _, ...rest } = busyInstanceIds.value
+    busyInstanceIds.value = rest
   }
 }
 
+function handleInstanceStatusChanged(evt: InstanceStatusChangedEvent) {
+  const idx = instances.value.findIndex((i) => i.id === evt.instanceId)
+  if (idx >= 0) {
+    if (evt.status === 6) {
+      instances.value = instances.value.filter((i) => i.id !== evt.instanceId)
+      if (activeInstanceId.value === evt.instanceId) {
+        activeInstanceId.value = null
+      }
+      return
+    }
+    const current = instances.value[idx]
+    instances.value[idx] = {
+      ...current,
+      status: evt.status,
+      lastError:
+        evt.status === 7
+          ? evt.message ?? current.lastError
+          : evt.status === 3
+            ? null
+            : current.lastError
+    }
+  } else if (evt.status !== 6) {
+    // 包括本页刚触发创建的新实例，尽快同步到列表以展示实时状态流转。
+    void refreshInstances()
+  }
+}
+
+function handleTemplatePullProgress(evt: TemplatePullProgressEvent) {
+  applyPullSnapshot(evt.templateId, {
+    status: evt.status,
+    progress: evt.progress,
+    message: evt.message,
+    error: evt.status === 'failed' ? evt.message ?? null : null
+  })
+  if (evt.status !== 'pulling') {
+    void refreshTemplateStatus(evt.templateId)
+  }
+}
+
+function handleBuildLogReceived(evt: BuildLogReceivedEvent) {
+  console.debug('[signalr] BuildLogReceived', evt.jobId, evt.line)
+}
+
+function handleHostMetricsUpdated(evt: HostMetricsUpdatedEvent) {
+  console.debug('[signalr] HostMetricsUpdated', evt.cpuUsage, evt.memUsedMb, evt.memTotalMb)
+}
+
+function syncRealtimeState() {
+  void refreshInstances()
+  if (selectedTemplateId.value) {
+    void refreshTemplateStatus(selectedTemplateId.value)
+  }
+}
+
+async function startHubConnection(connection: HubConnection) {
+  let retried = false
+  while (!disposed && hubConnection === connection) {
+    try {
+      await connection.start()
+      if (disposed || hubConnection !== connection) {
+        void connection.stop()
+        return
+      }
+      if (retried) {
+        // 首次连接经历重试后补偿同步，避免建链前错过的实时事件导致视图滞后。
+        syncRealtimeState()
+      }
+      return
+    } catch (err) {
+      retried = true
+      console.warn('SignalR 连接失败，3 秒后重试:', err)
+      await sleep(3000)
+    }
+  }
+}
+
+function connectWorkspaceHub() {
+  const connection = createWorkspaceConnection()
+  hubConnection = connection
+  connection.on('InstanceStatusChanged', handleInstanceStatusChanged)
+  connection.on('TemplatePullProgress', handleTemplatePullProgress)
+  connection.on('BuildLogReceived', handleBuildLogReceived)
+  connection.on('HostMetricsUpdated', handleHostMetricsUpdated)
+  connection.onreconnected(syncRealtimeState)
+  void startHubConnection(connection)
+}
+
 onMounted(() => {
+  disposed = false
+  connectWorkspaceHub()
   void refreshAll()
+})
+
+onBeforeUnmount(() => {
+  disposed = true
+  const connection = hubConnection
+  hubConnection = null
+  if (connection) {
+    void connection.stop()
+  }
+  for (const timer of pullPollTimers.values()) {
+    window.clearInterval(timer)
+  }
+  pullPollTimers.clear()
 })
 </script>
 
@@ -376,29 +691,33 @@ onMounted(() => {
             <div class="flex min-w-0 items-center gap-1.5">
               <span
                 class="h-1.5 w-1.5 shrink-0 rounded-full"
-                :class="selectedTemplateStatus?.ready ? 'bg-emerald-400' : 'bg-amber-400'"
+                :class="selectedTemplateDotClass"
               />
               <span
                 class="truncate text-slate-300"
-                :title="selectedTemplateStatus?.error ?? undefined"
+                :title="selectedTemplateStatus?.error ?? selectedPullState?.message ?? undefined"
               >
-                {{
-                  selectedTemplateStatus?.error
-                    ? '镜像状态检查失败'
-                    : selectedTemplateStatus?.ready
-                      ? '镜像已就绪'
-                      : '本地尚未拉取镜像'
-                }}
+                {{ selectedTemplateStatusText }}
               </span>
             </div>
             <button
               type="button"
               class="shrink-0 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-              :disabled="isPulling || creating"
+              :disabled="selectedPulling || creating"
               @click="handlePullSelectedTemplate"
             >
-              {{ pullingTemplateId === selectedTemplateId ? '拉取中...' : '拉取镜像' }}
+              {{ selectedPulling ? '拉取中...' : '拉取镜像' }}
             </button>
+          </div>
+          <div
+            v-if="selectedPulling"
+            class="mb-3 -mt-2 h-1 overflow-hidden rounded bg-slate-800"
+          >
+            <div
+              class="h-full bg-sky-500 transition-all"
+              :class="(selectedPullState?.progress ?? 0) <= 0 ? 'w-full animate-pulse opacity-70' : ''"
+              :style="(selectedPullState?.progress ?? 0) > 0 ? { width: `${Math.min(100, selectedPullState?.progress ?? 0)}%` } : undefined"
+            />
           </div>
 
           <!-- CPU & Memory -->
@@ -507,7 +826,8 @@ onMounted(() => {
                 <button
                   v-if="inst.status === 5"
                   type="button"
-                  class="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-emerald-500/20"
+                  class="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+                  :disabled="!!busyInstanceIds[inst.id]"
                   @click.stop="handleStart(inst.id)"
                 >
                   启动
@@ -515,14 +835,16 @@ onMounted(() => {
                 <button
                   v-if="inst.status === 3"
                   type="button"
-                  class="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-700"
+                  class="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  :disabled="!!busyInstanceIds[inst.id]"
                   @click.stop="handleStop(inst.id)"
                 >
                   停止
                 </button>
                 <button
                   type="button"
-                  class="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                  class="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+                  :disabled="!!busyInstanceIds[inst.id] || !canDestroyStatus(inst.status)"
                   @click.stop="handleDestroy(inst.id)"
                 >
                   销毁

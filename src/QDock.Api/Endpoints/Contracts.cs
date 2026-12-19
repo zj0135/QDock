@@ -38,6 +38,14 @@ public sealed record TemplateResponse(
         template.IsEnabled);
 }
 
+public sealed record TemplatePullAcceptedResponse(
+    string TemplateId,
+    string ImageRef,
+    string Status,
+    double Progress,
+    string? Message,
+    string? Error);
+
 public sealed record InstanceResponse(
     string Id,
     string Name,

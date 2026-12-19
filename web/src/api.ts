@@ -3,6 +3,7 @@ import type {
   HealthResponse,
   ImageTemplate,
   InstanceItem,
+  TemplatePullAcceptedResponse,
   TemplateStatusResponse
 } from './types'
 
@@ -10,7 +11,7 @@ const TOKEN_STORAGE_KEY = 'qdock.sessionToken'
 
 function readTokenFromUrl(): string | null {
   const url = new URL(window.location.href)
-  const token = url.searchParams.get('token')
+  const token = url.searchParams.get('token')?.trim()
   if (!token) return null
   sessionStorage.setItem(TOKEN_STORAGE_KEY, token)
   url.searchParams.delete('token')
@@ -29,14 +30,16 @@ export function getSessionToken(): string | null {
     return cachedToken
   }
 
-  const stored = sessionStorage.getItem(TOKEN_STORAGE_KEY)
+  const stored = sessionStorage.getItem(TOKEN_STORAGE_KEY)?.trim()
   if (stored) {
     cachedToken = stored
     return cachedToken
   }
 
-  const envToken = import.meta.env.VITE_QDOCK_TOKEN
-  cachedToken = typeof envToken === 'string' && envToken.length > 0 ? envToken : null
+  const envToken = typeof import.meta.env.VITE_QDOCK_TOKEN === 'string'
+    ? import.meta.env.VITE_QDOCK_TOKEN.trim()
+    : ''
+  cachedToken = envToken.length > 0 ? envToken : null
   return cachedToken
 }
 
@@ -79,7 +82,7 @@ export const api = {
   getTemplateStatus: (id: string) =>
     request<TemplateStatusResponse>(`/api/templates/${encodeURIComponent(id)}/status`),
   pullTemplateImage: (id: string) =>
-    request<{ templateId: string; imageRef: string; status: string }>(
+    request<TemplatePullAcceptedResponse>(
       `/api/templates/${encodeURIComponent(id)}/pull`,
       { method: 'POST' }
     ),

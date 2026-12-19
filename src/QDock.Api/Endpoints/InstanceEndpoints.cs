@@ -1,7 +1,9 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using QDock.Api.Services;
 using QDock.Core.Configuration;
 using QDock.Core.Domain;
+using QDock.Core.Orchestration;
 using QDock.Core.Persistence;
 using QDock.Core.Runtime;
 
@@ -44,6 +46,9 @@ public static class InstanceEndpoints
             QDockDbContext db,
             IEnumerable<IRuntimeProvider> providers,
             IOptions<QDockOptions> options,
+            HostQuotaGuard quotaGuard,
+            InstanceStateMachine stateMachine,
+            TemplatePullService pullService,
             ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
@@ -89,19 +94,38 @@ public static class InstanceEndpoints
                 TemplateId = template.Id,
                 Mode = template.Mode,
                 Arch = template.Arch,
-                Status = InstanceStatus.Provisioning,
+                Status = InstanceStatus.Pending,
                 CpuCores = cpu,
                 MemoryMb = memoryMb,
                 LastActiveAt = now,
                 CreatedAt = now
             };
 
-            db.Instances.Add(instance);
-            await db.SaveChangesAsync(ct);
+            // 创建前串行预扣配额，防止并发创建同时通过检查导致超卖。
+            var quota = await quotaGuard.TryReserveAsync(instanceId, template.Mode, memoryMb, ct);
+            if (!quota.Allowed)
+            {
+                return quota.IsConflict
+                    ? Results.Conflict(new { error = quota.RejectionReason })
+                    : Results.Json(new { error = quota.RejectionReason }, statusCode: StatusCodes.Status429TooManyRequests);
+            }
 
             RuntimeEndpoint? endpoint = null;
+            var instancePersisted = false;
             try
             {
+                await stateMachine.CreateAsync(db, instance, ct);
+                instancePersisted = true;
+                await stateMachine.TransitionAsync(db, instance, InstanceStatus.Provisioning, "正在准备运行环境", ct: ct);
+
+                if (template.Mode == RuntimeMode.UserModeBuild)
+                {
+                    // 复用/等待后台拉取任务，避免同步拉取与重复拉取；请求取消不会中断后台拉取。
+                    await pullService.WaitForImageAsync(template.Id, template.ImageRef, template.Arch, ct);
+                }
+
+                await stateMachine.TransitionAsync(db, instance, InstanceStatus.Starting, "正在启动容器", ct: ct);
+
                 var artifactPath = Path.Combine(options.Value.ArtifactsDir, instance.Id);
                 var spec = new InstanceSpec(
                     InstanceId: instance.Id,
@@ -123,15 +147,19 @@ public static class InstanceEndpoints
                     throw new InvalidOperationException("Container started but is not running.");
                 }
 
-                instance.ContainerId = endpoint.ContainerId;
-                instance.SshHostPort = endpoint.SshHostPort;
-                instance.VncHostPort = endpoint.VncHostPort;
-                instance.QmpHostPort = endpoint.QmpHostPort;
-                instance.Status = InstanceStatus.Running;
-                instance.LastError = null;
-                instance.LastActiveAt = DateTimeOffset.UtcNow;
-                instance.RowVersion++;
-                await db.SaveChangesAsync(ct);
+                // 容器已通过就绪探测，使用 CancellationToken.None 完成最终落库，避免尾声断连导致运行中容器与数据库状态不一致。
+                await stateMachine.TransitionAsync(
+                    db,
+                    instance,
+                    InstanceStatus.Running,
+                    mutate: i =>
+                    {
+                        i.ContainerId = endpoint.ContainerId;
+                        i.SshHostPort = endpoint.SshHostPort;
+                        i.VncHostPort = endpoint.VncHostPort;
+                        i.QmpHostPort = endpoint.QmpHostPort;
+                    },
+                    ct: CancellationToken.None);
 
                 return Results.Created(
                     $"/api/instances/{instance.Id}",
@@ -140,11 +168,13 @@ public static class InstanceEndpoints
             catch (Exception ex)
             {
                 // Roll back any container that was started, even if the client has already disconnected.
+                var containerCleanedUp = endpoint is null;
                 if (endpoint is not null)
                 {
                     try
                     {
                         await provider.DestroyAsync(endpoint, CancellationToken.None);
+                        containerCleanedUp = true;
                     }
                     catch (Exception cleanupEx)
                     {
@@ -155,25 +185,47 @@ public static class InstanceEndpoints
                     }
                 }
 
-                instance.ContainerId = null;
-                instance.Status = InstanceStatus.Error;
-                instance.LastError = ex.Message;
-                instance.RowVersion++;
-
-                // Do not reuse the request token here: a cancelled client must not leave the row in Provisioning.
-                try
+                // Do not reuse the request token here: a cancelled client must not leave the row in an intermediate state.
+                // 若容器回滚清理失败，保留 ContainerId 便于后续销毁接口或后台对账清理。
+                if (instancePersisted && instance.Status is not (InstanceStatus.Error or InstanceStatus.Destroyed))
                 {
-                    await db.SaveChangesAsync(CancellationToken.None);
+                    try
+                    {
+                        await stateMachine.TransitionAsync(
+                            db,
+                            instance,
+                            InstanceStatus.Error,
+                            ex.Message,
+                            mutate: i => i.ContainerId = containerCleanedUp ? null : endpoint?.ContainerId,
+                            ct: CancellationToken.None);
+                    }
+                    catch (Exception transitionEx) when (transitionEx is InvalidStateTransitionException or StateConcurrencyConflictException)
+                    {
+                        logger.LogWarning(
+                            transitionEx,
+                            "Could not transition instance {InstanceId} to Error after creation failure (current status: {Status})",
+                            instance.Id, instance.Status);
+                    }
+                    catch (Exception persistEx)
+                    {
+                        logger.LogError(persistEx, "Failed to persist error state for instance {InstanceId}", instance.Id);
+                    }
                 }
-                catch (Exception persistEx)
+
+                if (ex is InvalidStateTransitionException or StateConcurrencyConflictException)
                 {
-                    logger.LogError(persistEx, "Failed to persist error state for instance {InstanceId}", instance.Id);
+                    return Results.Conflict(new { error = ex.Message });
                 }
 
                 return Results.Problem(
                     title: "Failed to start instance",
                     detail: ex.Message,
                     statusCode: StatusCodes.Status500InternalServerError);
+            }
+            finally
+            {
+                // 进入 Running 后由数据库活跃实例统计接管；失败/取消时兜底释放，确保配额不泄漏。
+                await quotaGuard.ReleaseAsync(instanceId, quota.ReservationId);
             }
         });
 
@@ -182,6 +234,8 @@ public static class InstanceEndpoints
             QDockDbContext db,
             IEnumerable<IRuntimeProvider> providers,
             IOptions<QDockOptions> options,
+            HostQuotaGuard quotaGuard,
+            InstanceStateMachine stateMachine,
             ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
@@ -195,14 +249,9 @@ public static class InstanceEndpoints
                 return Results.NotFound(new { error = $"Instance '{id}' not found." });
             }
 
-            if (instance.Status == InstanceStatus.Destroyed)
+            if (!stateMachine.CanTransition(instance.Status, InstanceStatus.Starting))
             {
-                return Results.Conflict(new { error = $"Instance '{id}' has been destroyed." });
-            }
-
-            if (instance.Status is InstanceStatus.Running or InstanceStatus.Starting)
-            {
-                return Results.Conflict(new { error = $"Instance '{id}' is already {instance.Status}." });
+                return Results.Conflict(new { error = BuildStartConflictMessage(instance) });
             }
 
             if (string.IsNullOrWhiteSpace(instance.ContainerId))
@@ -219,37 +268,62 @@ public static class InstanceEndpoints
                 return Results.BadRequest(new { error = $"Runtime mode '{instance.Mode}' is not yet supported." });
             }
 
-            var endpoint = new RuntimeEndpoint(
-                instance.ContainerId,
-                instance.SshHostPort,
-                instance.VncHostPort,
-                instance.QmpHostPort);
+            // Stopped 实例不计入活跃实例，重启同样需要预扣配额。
+            var quota = await quotaGuard.TryReserveAsync(instance.Id, instance.Mode, instance.MemoryMb, ct);
+            if (!quota.Allowed)
+            {
+                return quota.IsConflict
+                    ? Results.Conflict(new { error = quota.RejectionReason })
+                    : Results.Json(new { error = quota.RejectionReason }, statusCode: StatusCodes.Status429TooManyRequests);
+            }
 
             try
             {
+                await stateMachine.TransitionAsync(db, instance, InstanceStatus.Starting, "正在重新启动容器", ct: ct);
+
+                var endpoint = new RuntimeEndpoint(
+                    instance.ContainerId,
+                    instance.SshHostPort,
+                    instance.VncHostPort,
+                    instance.QmpHostPort);
+
                 var started = await provider.StartExistingAsync(endpoint, ct);
                 if (!started || !await provider.ProbeReadyAsync(endpoint, ct))
                 {
                     const string message = "Container could not be started (it may have been removed outside QDock).";
-                    instance.Status = InstanceStatus.Error;
-                    instance.LastError = message;
-                    instance.RowVersion++;
-                    await db.SaveChangesAsync(CancellationToken.None);
+                    await stateMachine.TransitionAsync(
+                        db,
+                        instance,
+                        InstanceStatus.Error,
+                        message,
+                        ct: CancellationToken.None);
                     return Results.Conflict(new { error = message });
                 }
+
+                await stateMachine.TransitionAsync(db, instance, InstanceStatus.Running, ct: CancellationToken.None);
+                return Results.Ok(InstanceResponse.From(instance, options.Value));
+            }
+            catch (Exception ex) when (ex is InvalidStateTransitionException or StateConcurrencyConflictException)
+            {
+                return Results.Conflict(new { error = ex.Message });
             }
             catch (Exception ex)
             {
-                instance.Status = InstanceStatus.Error;
-                instance.LastError = ex.Message;
-                instance.RowVersion++;
-                try
+                if (instance.Status == InstanceStatus.Starting)
                 {
-                    await db.SaveChangesAsync(CancellationToken.None);
-                }
-                catch (Exception persistEx)
-                {
-                    logger.LogError(persistEx, "Failed to persist error state for instance {InstanceId}", instance.Id);
+                    try
+                    {
+                        await stateMachine.TransitionAsync(
+                            db,
+                            instance,
+                            InstanceStatus.Error,
+                            ex.Message,
+                            ct: CancellationToken.None);
+                    }
+                    catch (Exception persistEx)
+                    {
+                        logger.LogError(persistEx, "Failed to persist error state for instance {InstanceId}", instance.Id);
+                    }
                 }
 
                 return Results.Problem(
@@ -257,14 +331,10 @@ public static class InstanceEndpoints
                     detail: ex.Message,
                     statusCode: StatusCodes.Status500InternalServerError);
             }
-
-            instance.Status = InstanceStatus.Running;
-            instance.LastError = null;
-            instance.LastActiveAt = DateTimeOffset.UtcNow;
-            instance.RowVersion++;
-            await db.SaveChangesAsync(ct);
-
-            return Results.Ok(InstanceResponse.From(instance, options.Value));
+            finally
+            {
+                await quotaGuard.ReleaseAsync(instance.Id, quota.ReservationId);
+            }
         });
 
         group.MapPost("/{id}/stop", async (
@@ -273,8 +343,11 @@ public static class InstanceEndpoints
             QDockDbContext db,
             IEnumerable<IRuntimeProvider> providers,
             IOptions<QDockOptions> options,
+            InstanceStateMachine stateMachine,
+            ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
+            var logger = loggerFactory.CreateLogger("QDock.Instances");
             var instance = await db.Instances
                 .Include(i => i.Template)
                 .FirstOrDefaultAsync(i => i.Id == id, ct);
@@ -284,70 +357,162 @@ public static class InstanceEndpoints
                 return Results.NotFound(new { error = $"Instance '{id}' not found." });
             }
 
-            if (instance.Status is InstanceStatus.Destroyed or InstanceStatus.Stopped)
+            if (!stateMachine.CanTransition(instance.Status, InstanceStatus.Stopping))
             {
                 return Results.Conflict(new { error = $"Instance '{id}' is {instance.Status} and cannot be stopped." });
             }
 
-            if (!string.IsNullOrWhiteSpace(instance.ContainerId))
+            try
             {
-                var provider = providers.FirstOrDefault(p => p.SupportedMode == instance.Mode);
-                if (provider is not null)
+                await stateMachine.TransitionAsync(db, instance, InstanceStatus.Stopping, "正在停止实例", ct: ct);
+
+                if (!string.IsNullOrWhiteSpace(instance.ContainerId))
                 {
-                    var endpoint = new RuntimeEndpoint(
-                        instance.ContainerId,
-                        instance.SshHostPort,
-                        instance.VncHostPort,
-                        instance.QmpHostPort);
+                    var provider = providers.FirstOrDefault(p => p.SupportedMode == instance.Mode);
+                    if (provider is not null)
+                    {
+                        var endpoint = new RuntimeEndpoint(
+                            instance.ContainerId,
+                            instance.SshHostPort,
+                            instance.VncHostPort,
+                            instance.QmpHostPort);
 
-                    await provider.StopAsync(endpoint, graceful: force != true, ct);
+                        await provider.StopAsync(endpoint, graceful: force != true, ct);
+                    }
                 }
+
+                await stateMachine.TransitionAsync(db, instance, InstanceStatus.Stopped, ct: CancellationToken.None);
+                return Results.Ok(InstanceResponse.From(instance, options.Value));
             }
+            catch (Exception ex) when (ex is InvalidStateTransitionException or StateConcurrencyConflictException)
+            {
+                return Results.Conflict(new { error = ex.Message });
+            }
+            catch (Exception ex)
+            {
+                if (instance.Status == InstanceStatus.Stopping)
+                {
+                    try
+                    {
+                        await stateMachine.TransitionAsync(
+                            db,
+                            instance,
+                            InstanceStatus.Error,
+                            ex.Message,
+                            ct: CancellationToken.None);
+                    }
+                    catch (Exception persistEx)
+                    {
+                        logger.LogError(persistEx, "Failed to persist error state for instance {InstanceId}", instance.Id);
+                    }
+                }
 
-            instance.Status = InstanceStatus.Stopped;
-            instance.LastActiveAt = DateTimeOffset.UtcNow;
-            instance.RowVersion++;
-            await db.SaveChangesAsync(ct);
-
-            return Results.Ok(InstanceResponse.From(instance, options.Value));
+                return Results.Problem(
+                    title: "Failed to stop instance",
+                    detail: ex.Message,
+                    statusCode: StatusCodes.Status500InternalServerError);
+            }
         });
 
         group.MapDelete("/{id}", async (
             string id,
             QDockDbContext db,
             IEnumerable<IRuntimeProvider> providers,
+            InstanceStateMachine stateMachine,
+            ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
+            var logger = loggerFactory.CreateLogger("QDock.Instances");
             var instance = await db.Instances.FirstOrDefaultAsync(i => i.Id == id, ct);
             if (instance is null)
             {
                 return Results.NotFound(new { error = $"Instance '{id}' not found." });
             }
 
-            if (!string.IsNullOrWhiteSpace(instance.ContainerId))
+            if (instance.Status == InstanceStatus.Destroyed)
             {
-                var provider = providers.FirstOrDefault(p => p.SupportedMode == instance.Mode);
-                if (provider is not null)
-                {
-                    var endpoint = new RuntimeEndpoint(
-                        instance.ContainerId,
-                        instance.SshHostPort,
-                        instance.VncHostPort,
-                        instance.QmpHostPort);
-
-                    await provider.DestroyAsync(endpoint, ct);
-                }
+                return Results.NoContent();
             }
 
-            instance.Status = InstanceStatus.Destroyed;
-            instance.RowVersion++;
-            await db.SaveChangesAsync(ct);
+            // 运行中实例先流转到 Stopping，符合 Running -> Stopping -> Destroyed 状态图。
+            if (instance.Status == InstanceStatus.Running)
+            {
+                try
+                {
+                    await stateMachine.TransitionAsync(db, instance, InstanceStatus.Stopping, "正在销毁实例", ct: ct);
+                }
+                catch (Exception ex) when (ex is InvalidStateTransitionException or StateConcurrencyConflictException)
+                {
+                    return Results.Conflict(new { error = ex.Message });
+                }
+            }
+            else if (!stateMachine.CanTransition(instance.Status, InstanceStatus.Destroyed))
+            {
+                return Results.Conflict(new
+                {
+                    error = $"Instance '{id}' is {instance.Status} and cannot be destroyed."
+                });
+            }
 
-            return Results.NoContent();
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(instance.ContainerId))
+                {
+                    var provider = providers.FirstOrDefault(p => p.SupportedMode == instance.Mode);
+                    if (provider is not null)
+                    {
+                        var endpoint = new RuntimeEndpoint(
+                            instance.ContainerId,
+                            instance.SshHostPort,
+                            instance.VncHostPort,
+                            instance.QmpHostPort);
+
+                        await provider.DestroyAsync(endpoint, ct);
+                    }
+                }
+
+                await stateMachine.TransitionAsync(db, instance, InstanceStatus.Destroyed, ct: CancellationToken.None);
+                return Results.NoContent();
+            }
+            catch (Exception ex) when (ex is InvalidStateTransitionException or StateConcurrencyConflictException)
+            {
+                return Results.Conflict(new { error = ex.Message });
+            }
+            catch (Exception ex)
+            {
+                if (instance.Status == InstanceStatus.Stopping)
+                {
+                    try
+                    {
+                        await stateMachine.TransitionAsync(
+                            db,
+                            instance,
+                            InstanceStatus.Error,
+                            ex.Message,
+                            ct: CancellationToken.None);
+                    }
+                    catch (Exception persistEx)
+                    {
+                        logger.LogError(persistEx, "Failed to persist error state for instance {InstanceId}", instance.Id);
+                    }
+                }
+
+                return Results.Problem(
+                    title: "Failed to destroy instance",
+                    detail: ex.Message,
+                    statusCode: StatusCodes.Status500InternalServerError);
+            }
         });
 
         return group;
     }
+
+    private static string BuildStartConflictMessage(Instance instance) => instance.Status switch
+    {
+        InstanceStatus.Destroyed => $"Instance '{instance.Id}' has been destroyed.",
+        InstanceStatus.Running or InstanceStatus.Starting => $"Instance '{instance.Id}' is already {instance.Status}.",
+        _ => $"Instance '{instance.Id}' cannot be started from status {instance.Status}."
+    };
 
     private static string? NormalizeSourceHostPath(string? rawPath, out string? error)
     {

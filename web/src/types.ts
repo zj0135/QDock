@@ -28,6 +28,8 @@ export interface ImageTemplate {
   isEnabled: boolean
 }
 
+export type TemplatePullStatus = 'idle' | 'pulling' | 'succeeded' | 'failed'
+
 export interface TemplateStatusResponse {
   templateId: string
   mode: RuntimeMode
@@ -35,6 +37,43 @@ export interface TemplateStatusResponse {
   ready: boolean
   detail?: string | null
   error?: string
+  pullStatus?: TemplatePullStatus
+  pullProgress?: number
+  pullMessage?: string | null
+  pullError?: string | null
+}
+
+export interface TemplatePullAcceptedResponse {
+  templateId: string
+  imageRef: string
+  status: TemplatePullStatus
+  progress: number
+  message?: string | null
+  error?: string | null
+}
+
+export interface InstanceStatusChangedEvent {
+  instanceId: string
+  status: InstanceStatus
+  message?: string | null
+}
+
+export interface TemplatePullProgressEvent {
+  templateId: string
+  status: TemplatePullStatus
+  progress: number
+  message?: string | null
+}
+
+export interface BuildLogReceivedEvent {
+  jobId: string
+  line: string
+}
+
+export interface HostMetricsUpdatedEvent {
+  cpuUsage: number
+  memUsedMb: number
+  memTotalMb: number
 }
 
 export interface InstanceItem {

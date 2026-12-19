@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using QDock.Api.Services;
 using QDock.Core.Configuration;
 using QDock.Core.Domain;
 using QDock.Core.Persistence;
@@ -43,6 +44,7 @@ public static class TemplateEndpoints
             string id,
             QDockDbContext db,
             DockerUserModeProvider userModeProvider,
+            TemplatePullService pullService,
             IOptions<QDockOptions> options,
             CancellationToken ct) =>
         {
@@ -51,6 +53,12 @@ public static class TemplateEndpoints
             {
                 return Results.NotFound(new { error = $"Template '{id}' not found." });
             }
+
+            var pull = pullService.GetSnapshot(template.Id);
+            var pullStatus = pull?.Status ?? "idle";
+            var pullProgress = pull?.Progress ?? 0d;
+            var pullMessage = pull?.Message;
+            var pullError = pull?.Error;
 
             bool ready;
             string? detail = null;
@@ -69,7 +77,11 @@ public static class TemplateEndpoints
                         mode = template.Mode,
                         imageRef = template.ImageRef,
                         ready = false,
-                        error = ex.Message
+                        error = ex.Message,
+                        pullStatus,
+                        pullProgress,
+                        pullMessage,
+                        pullError
                     });
                 }
             }
@@ -86,14 +98,18 @@ public static class TemplateEndpoints
                 mode = template.Mode,
                 imageRef = template.ImageRef,
                 ready,
-                detail
+                detail,
+                pullStatus,
+                pullProgress,
+                pullMessage,
+                pullError
             });
         });
 
         group.MapPost("/{id}/pull", async (
             string id,
             QDockDbContext db,
-            DockerUserModeProvider userModeProvider,
+            TemplatePullService pullService,
             CancellationToken ct) =>
         {
             var template = await db.ImageTemplates.AsNoTracking().FirstOrDefaultAsync(t => t.Id == id, ct);
@@ -107,8 +123,16 @@ public static class TemplateEndpoints
                 return Results.BadRequest(new { error = "Only user-mode Docker templates support image pull." });
             }
 
-            await userModeProvider.PullImageAsync(template.ImageRef, template.Arch, null, ct);
-            return Results.Ok(new { templateId = template.Id, imageRef = template.ImageRef, status = "pulled" });
+            var snapshot = await pullService.StartPullAsync(template.Id, template.ImageRef, template.Arch, ct);
+            return Results.Accepted(
+                $"/api/templates/{template.Id}/status",
+                new TemplatePullAcceptedResponse(
+                    template.Id,
+                    template.ImageRef,
+                    snapshot.Status,
+                    snapshot.Progress,
+                    snapshot.Message,
+                    snapshot.Error));
         });
 
         return group;

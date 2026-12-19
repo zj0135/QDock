@@ -1,13 +1,18 @@
 using System.Security.Cryptography;
+using System.Text.Json;
 using Docker.DotNet;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using QDock.Api.Endpoints;
+using QDock.Api.Hubs;
 using QDock.Api.Middleware;
+using QDock.Api.Services;
 using QDock.Core.Configuration;
+using QDock.Core.Orchestration;
 using QDock.Core.Persistence;
 using QDock.Runtime.Docker;
 using Serilog;
+using Serilog.Events;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -27,8 +32,13 @@ builder.Host.UseSerilog((context, services, configuration) =>
     Directory.CreateDirectory(qdock.LogsDir);
 
     configuration
+        .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
+        .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
         .ReadFrom.Configuration(context.Configuration)
         .ReadFrom.Services(services)
+        // Hosting.Diagnostics 会以原始 URL（含 ?access_token= / ?token=）输出请求日志，强制保持 Warning，
+        // 统一由下方 UseSerilogRequestLogging 记录不含 QueryString 的请求路径。
+        .MinimumLevel.Override("Microsoft.AspNetCore.Hosting.Diagnostics", LogEventLevel.Warning)
         .Enrich.FromLogContext()
         .WriteTo.Console()
         .WriteTo.File(
@@ -58,6 +68,17 @@ builder.Services.AddDbContext<QDockDbContext>((sp, dbOptions) =>
 });
 
 builder.Services.AddQDockDockerRuntime();
+
+builder.Services.AddSignalR().AddJsonProtocol(options =>
+{
+    options.PayloadSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+});
+
+builder.Services.AddSingleton<InstanceStateMachine>();
+builder.Services.AddSingleton<HostQuotaGuard>();
+builder.Services.AddSingleton<WorkspaceEventPublisher>();
+builder.Services.AddSingleton<IInstanceStateNotifier>(sp => sp.GetRequiredService<WorkspaceEventPublisher>());
+builder.Services.AddSingleton<TemplatePullService>();
 
 var app = builder.Build();
 
@@ -138,5 +159,6 @@ app.MapGet("/api/health", async (IDockerClient dockerClient, IOptions<QDockOptio
 app.MapTemplateEndpoints();
 app.MapInstanceEndpoints();
 app.MapTtyWebSocket();
+app.MapHub<WorkspaceHub>("/hubs/workspace");
 
 app.Run();
