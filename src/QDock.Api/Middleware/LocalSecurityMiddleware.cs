@@ -1,3 +1,4 @@
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Options;
@@ -31,7 +32,7 @@ public sealed class LocalSecurityMiddleware(RequestDelegate next, IOptions<QDock
             }
         }
 
-        // 2. Validate lightweight session token when configured (except /api/health).
+        // 2. Validate the session token (always configured: either explicit or generated at startup).
         if (!string.IsNullOrWhiteSpace(_options.SessionToken) &&
             !path.Equals("/api/health", StringComparison.OrdinalIgnoreCase))
         {
@@ -56,8 +57,11 @@ public sealed class LocalSecurityMiddleware(RequestDelegate next, IOptions<QDock
             return false;
         }
 
+        // Same-origin is only trusted when the Host header points at a loopback address.
+        // This prevents DNS rebinding from turning an attacker-controlled domain into "self".
         var selfOrigin = $"{request.Scheme}://{request.Host}".TrimEnd('/');
-        if (origin.Equals(selfOrigin, StringComparison.OrdinalIgnoreCase))
+        if (IsLoopbackHost(request.Host.Host) &&
+            origin.Equals(selfOrigin, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
@@ -71,6 +75,22 @@ public sealed class LocalSecurityMiddleware(RequestDelegate next, IOptions<QDock
         }
 
         return false;
+    }
+
+    private static bool IsLoopbackHost(string host)
+    {
+        if (string.IsNullOrEmpty(host))
+        {
+            return false;
+        }
+
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var candidate = host.Trim('[', ']');
+        return IPAddress.TryParse(candidate, out var address) && IPAddress.IsLoopback(address);
     }
 
     private static bool FixedTimeEquals(string? a, string b)

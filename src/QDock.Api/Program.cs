@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Docker.DotNet;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -9,6 +10,16 @@ using QDock.Runtime.Docker;
 using Serilog;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Bind to loopback only unless explicit URLs are configured (--urls / ASPNETCORE_URLS / launchSettings).
+var hasExplicitUrls =
+    !string.IsNullOrWhiteSpace(builder.Configuration["urls"]) ||
+    !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ASPNETCORE_URLS")) ||
+    !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DOTNET_URLS"));
+if (!hasExplicitUrls)
+{
+    builder.WebHost.UseUrls("http://127.0.0.1:5000");
+}
 
 builder.Host.UseSerilog((context, services, configuration) =>
 {
@@ -29,12 +40,21 @@ builder.Host.UseSerilog((context, services, configuration) =>
 
 builder.Services
     .AddOptions<QDockOptions>()
-    .Bind(builder.Configuration.GetSection(QDockOptions.SectionName));
+    .Bind(builder.Configuration.GetSection(QDockOptions.SectionName))
+    .PostConfigure(options =>
+    {
+        // Never run without a session token: generate an ephemeral one when not explicitly configured.
+        if (string.IsNullOrWhiteSpace(options.SessionToken))
+        {
+            options.SessionToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        }
+    });
 
 builder.Services.AddDbContext<QDockDbContext>((sp, dbOptions) =>
 {
     var qdock = sp.GetRequiredService<IOptions<QDockOptions>>().Value;
     dbOptions.UseSqlite($"Data Source={qdock.DatabasePath}");
+    dbOptions.AddInterceptors(new SqliteConnectionPragmaInterceptor());
 });
 
 builder.Services.AddQDockDockerRuntime();
@@ -43,6 +63,20 @@ var app = builder.Build();
 
 var qdockOptions = app.Services.GetRequiredService<IOptions<QDockOptions>>().Value;
 qdockOptions.EnsureDirectoriesCreated();
+
+var sessionTokenPath = Path.Combine(qdockOptions.RuntimeDir, "session-token");
+await File.WriteAllTextAsync(sessionTokenPath, qdockOptions.SessionToken ?? string.Empty);
+if (!OperatingSystem.IsWindows())
+{
+    File.SetUnixFileMode(sessionTokenPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+}
+
+var sessionTokenConfigured = !string.IsNullOrWhiteSpace(app.Configuration["QDock:SessionToken"]);
+app.Logger.LogInformation(
+    sessionTokenConfigured
+        ? "QDock session token loaded from configuration (also written to {SessionTokenPath})."
+        : "QDock:SessionToken is not configured; generated an ephemeral session token for this run (written to {SessionTokenPath}).",
+    sessionTokenPath);
 
 using (var scope = app.Services.CreateScope())
 {

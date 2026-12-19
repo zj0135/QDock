@@ -3,6 +3,7 @@ using Microsoft.Extensions.Options;
 using QDock.Core.Configuration;
 using QDock.Core.Domain;
 using QDock.Core.Persistence;
+using QDock.Core.Runtime;
 using QDock.Runtime.Docker;
 
 namespace QDock.Api.Endpoints;
@@ -19,7 +20,8 @@ public static class TemplateEndpoints
 
             if (!string.IsNullOrWhiteSpace(arch))
             {
-                query = query.Where(t => t.Arch == arch);
+                var normalizedArch = ArchitectureNormalizer.Normalize(arch);
+                query = query.Where(t => t.Arch == normalizedArch);
             }
 
             if (mode.HasValue)
@@ -34,7 +36,7 @@ public static class TemplateEndpoints
                 .ThenBy(t => t.OsVersion)
                 .ToListAsync(ct);
 
-            return Results.Ok(templates);
+            return Results.Ok(templates.Select(TemplateResponse.From).ToList());
         });
 
         group.MapGet("/{id}/status", async (
@@ -57,7 +59,7 @@ public static class TemplateEndpoints
             {
                 try
                 {
-                    ready = await userModeProvider.IsImageReadyAsync(template.ImageRef, ct);
+                    ready = await userModeProvider.IsImageReadyAsync(template.ImageRef, template.Arch, ct);
                 }
                 catch (Exception ex)
                 {
@@ -73,7 +75,7 @@ public static class TemplateEndpoints
             }
             else
             {
-                var baseImagePath = Path.Combine(options.Value.BaseImagesDir, template.ImageRef);
+                var baseImagePath = ResolveDataRelativePath(options.Value.BaseImagesDir, template.ImageRef);
                 ready = File.Exists(baseImagePath);
                 detail = baseImagePath;
             }
@@ -110,5 +112,21 @@ public static class TemplateEndpoints
         });
 
         return group;
+    }
+
+    /// <summary>
+    /// Resolves a data-relative logical path (stored with POSIX separators in the database)
+    /// against a host root directory, tolerating legacy backslash-separated values.
+    /// </summary>
+    private static string ResolveDataRelativePath(string root, string relativePath)
+    {
+        var segments = relativePath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+        var path = root;
+        foreach (var segment in segments)
+        {
+            path = Path.Combine(path, segment);
+        }
+
+        return path;
     }
 }

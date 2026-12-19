@@ -28,6 +28,15 @@ export interface ImageTemplate {
   isEnabled: boolean
 }
 
+export interface TemplateStatusResponse {
+  templateId: string
+  mode: RuntimeMode
+  imageRef: string
+  ready: boolean
+  detail?: string | null
+  error?: string
+}
+
 export interface InstanceItem {
   id: string
   name: string
@@ -44,6 +53,7 @@ export interface InstanceItem {
   lastActiveAt: string
   lastError?: string | null
   createdAt: string
+  artifactHostPath?: string
   template?: ImageTemplate | null
 }
 

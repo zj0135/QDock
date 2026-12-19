@@ -2,7 +2,13 @@
 import { computed, onMounted, ref } from 'vue'
 import { api } from './api'
 import TerminalPane from './components/TerminalPane.vue'
-import { statusLabel, type HealthResponse, type ImageTemplate, type InstanceItem } from './types'
+import {
+  statusLabel,
+  type HealthResponse,
+  type ImageTemplate,
+  type InstanceItem,
+  type TemplateStatusResponse
+} from './types'
 
 const health = ref<HealthResponse | null>(null)
 const templates = ref<ImageTemplate[]>([])
@@ -18,6 +24,8 @@ const activeInstanceId = ref<string | null>(null)
 const sidebarOpen = ref(true)
 const creating = ref(false)
 const loading = ref(false)
+const pullingTemplateId = ref<string | null>(null)
+const templateStatus = ref<Record<string, TemplateStatusResponse>>({})
 const errorMessage = ref<string | null>(null)
 
 const availableArchs = computed(() => {
@@ -29,9 +37,41 @@ const filteredTemplates = computed(() =>
   templates.value.filter((t) => t.mode === 0 && t.arch === selectedArch.value)
 )
 
+const selectedTemplate = computed(
+  () => templates.value.find((t) => t.id === selectedTemplateId.value) ?? null
+)
+
+const selectedTemplateStatus = computed(() =>
+  selectedTemplateId.value ? templateStatus.value[selectedTemplateId.value] ?? null : null
+)
+
+const isPulling = computed(() => pullingTemplateId.value !== null)
+
 const activeInstance = computed(
   () => instances.value.find((i) => i.id === activeInstanceId.value) ?? null
 )
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+async function refreshTemplateStatus(id: string) {
+  try {
+    const status = await api.getTemplateStatus(id)
+    templateStatus.value = { ...templateStatus.value, [id]: status }
+  } catch (err) {
+    templateStatus.value = {
+      ...templateStatus.value,
+      [id]: {
+        templateId: id,
+        mode: 0,
+        imageRef: '',
+        ready: false,
+        error: errorText(err)
+      }
+    }
+  }
+}
 
 async function refreshAll() {
   loading.value = true
@@ -57,7 +97,7 @@ async function refreshAll() {
       activeInstanceId.value = null
     }
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : String(err)
+    errorMessage.value = errorText(err)
   } finally {
     loading.value = false
   }
@@ -75,25 +115,85 @@ function selectTemplate(tpl: ImageTemplate) {
   selectedTemplateId.value = tpl.id
   cpuCores.value = tpl.defaultCpu
   memoryMb.value = tpl.defaultMemoryMb
+  void refreshTemplateStatus(tpl.id)
+}
+
+async function handlePullTemplate(id: string) {
+  if (pullingTemplateId.value) return
+  pullingTemplateId.value = id
+  errorMessage.value = null
+  try {
+    await api.pullTemplateImage(id)
+  } catch (err) {
+    errorMessage.value = errorText(err)
+  } finally {
+    await refreshTemplateStatus(id)
+    pullingTemplateId.value = null
+  }
+}
+
+function handlePullSelectedTemplate() {
+  if (selectedTemplateId.value) {
+    void handlePullTemplate(selectedTemplateId.value)
+  }
 }
 
 async function handleCreateInstance() {
   if (!selectedTemplateId.value) return
+
+  const cpu = Number(cpuCores.value)
+  const memory = Number(memoryMb.value)
+  if (!Number.isInteger(cpu) || cpu < 1 || cpu > 64) {
+    errorMessage.value = 'CPU 核数需为 1–64 的整数'
+    return
+  }
+  if (!Number.isFinite(memory) || memory < 256 || memory > 1048576) {
+    errorMessage.value = '内存需为 256–1048576 MB 之间的数值'
+    return
+  }
+
+  const templateId = selectedTemplateId.value
   creating.value = true
   errorMessage.value = null
   try {
+    const status = templateStatus.value[templateId]
+    if (!status || !status.ready) {
+      pullingTemplateId.value = templateId
+      await api.pullTemplateImage(templateId)
+      pullingTemplateId.value = null
+      await refreshTemplateStatus(templateId)
+    }
+
     const created = await api.createInstance({
-      templateId: selectedTemplateId.value,
-      cpuCores: cpuCores.value,
-      memoryMb: memoryMb.value,
+      templateId,
+      cpuCores: cpu,
+      memoryMb: memory,
       sourceHostPath: sourceHostPath.value.trim() || undefined
     })
     instances.value.unshift(created)
     activeInstanceId.value = created.id
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : String(err)
+    const message = errorText(err)
+    pullingTemplateId.value = null
+    await refreshAll()
+    errorMessage.value = message
   } finally {
     creating.value = false
+    pullingTemplateId.value = null
+  }
+}
+
+async function handleStart(id: string) {
+  errorMessage.value = null
+  try {
+    const updated = await api.startInstance(id)
+    const idx = instances.value.findIndex((i) => i.id === id)
+    if (idx >= 0) instances.value[idx] = updated
+    activeInstanceId.value = id
+  } catch (err) {
+    const message = errorText(err)
+    await refreshAll()
+    errorMessage.value = message
   }
 }
 
@@ -104,7 +204,9 @@ async function handleStop(id: string) {
     const idx = instances.value.findIndex((i) => i.id === id)
     if (idx >= 0) instances.value[idx] = updated
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : String(err)
+    const message = errorText(err)
+    await refreshAll()
+    errorMessage.value = message
   }
 }
 
@@ -117,7 +219,7 @@ async function handleDestroy(id: string) {
       activeInstanceId.value = null
     }
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : String(err)
+    errorMessage.value = errorText(err)
   }
 }
 
@@ -266,6 +368,39 @@ onMounted(() => {
             </div>
           </div>
 
+          <!-- Template image readiness -->
+          <div
+            v-if="selectedTemplate"
+            class="mb-3 flex items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-900/60 px-2.5 py-1.5 text-[11px]"
+          >
+            <div class="flex min-w-0 items-center gap-1.5">
+              <span
+                class="h-1.5 w-1.5 shrink-0 rounded-full"
+                :class="selectedTemplateStatus?.ready ? 'bg-emerald-400' : 'bg-amber-400'"
+              />
+              <span
+                class="truncate text-slate-300"
+                :title="selectedTemplateStatus?.error ?? undefined"
+              >
+                {{
+                  selectedTemplateStatus?.error
+                    ? '镜像状态检查失败'
+                    : selectedTemplateStatus?.ready
+                      ? '镜像已就绪'
+                      : '本地尚未拉取镜像'
+                }}
+              </span>
+            </div>
+            <button
+              type="button"
+              class="shrink-0 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+              :disabled="isPulling || creating"
+              @click="handlePullSelectedTemplate"
+            >
+              {{ pullingTemplateId === selectedTemplateId ? '拉取中...' : '拉取镜像' }}
+            </button>
+          </div>
+
           <!-- CPU & Memory -->
           <div class="mb-3 grid grid-cols-2 gap-2">
             <div>
@@ -274,7 +409,7 @@ onMounted(() => {
                 v-model.number="cpuCores"
                 type="number"
                 min="1"
-                max="32"
+                max="64"
                 class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
               />
             </div>
@@ -284,6 +419,7 @@ onMounted(() => {
                 v-model.number="memoryMb"
                 type="number"
                 min="256"
+                max="1048576"
                 step="256"
                 class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
               />
@@ -307,7 +443,13 @@ onMounted(() => {
             :disabled="creating || !selectedTemplateId"
             @click="handleCreateInstance"
           >
-            {{ creating ? '正在拉起容器...' : '启动交叉打包终端' }}
+            {{
+              creating
+                ? isPulling
+                  ? '正在拉取镜像...'
+                  : '正在拉起容器...'
+                : '启动交叉打包终端'
+            }}
           </button>
         </div>
 
@@ -355,7 +497,21 @@ onMounted(() => {
                 <span>·</span>
                 <span>{{ inst.cpuCores }}C / {{ inst.memoryMb }}MB</span>
               </div>
+              <div
+                v-if="inst.status === 7 && inst.lastError"
+                class="mb-2 break-words rounded bg-rose-500/10 px-1.5 py-1 text-[10px] leading-snug text-rose-300"
+              >
+                {{ inst.lastError }}
+              </div>
               <div class="flex items-center gap-1.5">
+                <button
+                  v-if="inst.status === 5"
+                  type="button"
+                  class="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-emerald-500/20"
+                  @click.stop="handleStart(inst.id)"
+                >
+                  启动
+                </button>
                 <button
                   v-if="inst.status === 3"
                   type="button"
@@ -379,6 +535,25 @@ onMounted(() => {
 
       <!-- Right Workspace -->
       <main class="flex min-w-0 flex-1 flex-col">
+        <div
+          v-if="activeInstance"
+          class="flex shrink-0 items-center justify-between gap-3 border-b border-slate-800 bg-slate-900/40 px-3 py-1.5 text-[11px] text-slate-400"
+        >
+          <div class="flex min-w-0 items-center gap-2">
+            <span class="truncate font-medium text-slate-200">{{ activeInstance.name }}</span>
+            <span class="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono uppercase">
+              {{ activeInstance.arch }}
+            </span>
+            <span class="shrink-0">{{ statusLabel(activeInstance.status) }}</span>
+          </div>
+          <div class="flex min-w-0 items-center gap-1.5">
+            <span class="shrink-0 text-slate-500">产物目录</span>
+            <span class="truncate font-mono text-slate-300" :title="activeInstance.artifactHostPath">
+              {{ activeInstance.artifactHostPath || '—' }}
+            </span>
+          </div>
+        </div>
+
         <template v-if="activeInstance && activeInstance.status === 3">
           <TerminalPane :instance-id="activeInstance.id" />
         </template>

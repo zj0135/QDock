@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Runtime.InteropServices;
 using Docker.DotNet;
@@ -15,13 +16,28 @@ public sealed class DockerUserModeProvider(
     IOptions<QDockOptions> options,
     ILogger<DockerUserModeProvider> logger) : IRuntimeProvider
 {
+    private const string BinfmtImageRef = "tonistiigi/binfmt:latest";
+    private const string LocalImageRepositoryPrefix = "qdock-local";
+
+    private static readonly string[] CacheEnvironmentVariables =
+    [
+        "XDG_CACHE_HOME=/workspace/.cache",
+        "CCACHE_DIR=/workspace/.cache/ccache",
+        "CARGO_HOME=/workspace/.cache/cargo",
+        "PIP_CACHE_DIR=/workspace/.cache/pip",
+        "NPM_CONFIG_CACHE=/workspace/.cache/npm",
+        "GOCACHE=/workspace/.cache/go-build",
+        "GOMODCACHE=/workspace/.cache/go-mod"
+    ];
+
     private readonly QDockOptions _options = options.Value;
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _environmentLocks = new();
 
     public RuntimeMode SupportedMode => RuntimeMode.UserModeBuild;
 
     public async Task EnsureEnvironmentAsync(string arch, CancellationToken ct = default)
     {
-        var normalizedArch = NormalizeArch(arch);
+        var normalizedArch = ArchitectureNormalizer.Normalize(arch);
         var hostArch = GetHostArch();
         if (normalizedArch == hostArch)
         {
@@ -45,29 +61,80 @@ public sealed class DockerUserModeProvider(
         };
 
         var binfmtPath = Path.Combine("/proc/sys/fs/binfmt_misc", binfmtEntry);
-        if (File.Exists(binfmtPath))
+        if (IsBinfmtHandlerRegistered(binfmtPath))
         {
             return;
         }
 
-        logger.LogInformation("Registering binfmt_misc handler for {Arch} via tonistiigi/binfmt", normalizedArch);
-
-        var binfmtImage = ResolveImageRef("tonistiigi/binfmt:latest");
-        await PullImageAsync("tonistiigi/binfmt:latest", hostArch, null, ct);
-
-        var created = await dockerClient.Containers.CreateContainerAsync(new CreateContainerParameters
+        // Serialize registration per architecture so concurrent instance creations don't race.
+        var archLock = _environmentLocks.GetOrAdd(normalizedArch, _ => new SemaphoreSlim(1, 1));
+        await archLock.WaitAsync(ct);
+        try
         {
-            Image = binfmtImage,
-            Cmd = ["--install", normalizedArch],
-            HostConfig = new HostConfig
+            if (IsBinfmtHandlerRegistered(binfmtPath))
             {
-                Privileged = true,
-                AutoRemove = true
+                return;
             }
-        }, ct);
 
-        await dockerClient.Containers.StartContainerAsync(created.ID, new ContainerStartParameters(), ct);
-        await dockerClient.Containers.WaitContainerAsync(created.ID, ct);
+            logger.LogInformation("Registering binfmt_misc handler for {Arch} via tonistiigi/binfmt", normalizedArch);
+
+            var binfmtResolvedRef = ResolveImageRef(BinfmtImageRef);
+            var (binfmtRepository, binfmtTag) = BuildArchScopedImageRef(binfmtResolvedRef, hostArch);
+            var binfmtLocalRef = $"{binfmtRepository}:{binfmtTag}";
+
+            await PullImageAsync(BinfmtImageRef, hostArch, null, ct);
+
+            // Do not use AutoRemove: the daemon may delete the container before WaitContainerAsync observes it.
+            var created = await dockerClient.Containers.CreateContainerAsync(new CreateContainerParameters
+            {
+                Image = binfmtLocalRef,
+                Cmd = ["--install", normalizedArch],
+                Labels = new Dictionary<string, string>
+                {
+                    ["managed-by"] = "qdock",
+                    ["instance-id"] = $"binfmt-{normalizedArch}",
+                    ["purpose"] = "binfmt-registration"
+                },
+                HostConfig = new HostConfig
+                {
+                    Privileged = true
+                }
+            }, ct);
+
+            try
+            {
+                var started = await dockerClient.Containers.StartContainerAsync(
+                    created.ID,
+                    new ContainerStartParameters(),
+                    ct);
+                if (!started)
+                {
+                    throw new InvalidOperationException(
+                        $"Docker failed to start binfmt registration container {created.ID}.");
+                }
+
+                var waitResponse = await dockerClient.Containers.WaitContainerAsync(created.ID, ct);
+                if (waitResponse.StatusCode != 0)
+                {
+                    throw new InvalidOperationException(
+                        $"binfmt_misc registration for '{normalizedArch}' failed with exit code {waitResponse.StatusCode}.");
+                }
+            }
+            finally
+            {
+                await RemoveContainerQuietlyAsync(created.ID, "binfmt registration");
+            }
+
+            if (!IsBinfmtHandlerRegistered(binfmtPath))
+            {
+                throw new InvalidOperationException(
+                    $"binfmt_misc handler '{binfmtEntry}' is not enabled with the F (fix-binary) flag after registration.");
+            }
+        }
+        finally
+        {
+            archLock.Release();
+        }
     }
 
     public string ResolveImageRef(string imageRef)
@@ -111,18 +178,22 @@ public sealed class DockerUserModeProvider(
         return $"{mirror}/{imageRef}";
     }
 
-    public async Task<bool> IsImageReadyAsync(string imageRef, CancellationToken ct = default)
+    public async Task<bool> IsImageReadyAsync(string imageRef, string arch, CancellationToken ct = default)
     {
+        var normalizedArch = ArchitectureNormalizer.Normalize(arch);
         var resolvedRef = ResolveImageRef(imageRef);
-        try
+        var (repository, tag) = BuildArchScopedImageRef(resolvedRef, normalizedArch);
+        var archScopedRef = $"{repository}:{tag}";
+
+        // The arch-scoped tag is only created after a successful pull with Platform=linux/{arch},
+        // so its presence is the authoritative signal (inspect.Architecture is unreliable for
+        // multi-platform indexes on the containerd image store).
+        if (await ImageExistsAsync(archScopedRef, ct))
         {
-            await dockerClient.Images.InspectImageAsync(resolvedRef, ct);
             return true;
         }
-        catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
-        {
-            return false;
-        }
+
+        return await IsImageArchReadyAsync(resolvedRef, normalizedArch, ct);
     }
 
     public async Task PullImageAsync(
@@ -131,9 +202,10 @@ public sealed class DockerUserModeProvider(
         IProgress<JSONMessage>? progress = null,
         CancellationToken ct = default)
     {
+        var normalizedArch = ArchitectureNormalizer.Normalize(arch);
         var resolvedRef = ResolveImageRef(imageRef);
         var (fromImage, tag) = SplitImageRef(resolvedRef);
-        var platform = $"linux/{NormalizeArch(arch)}";
+        var platform = $"linux/{normalizedArch}";
 
         logger.LogInformation("Pulling image {ImageRef} for platform {Platform}", resolvedRef, platform);
 
@@ -147,19 +219,22 @@ public sealed class DockerUserModeProvider(
             authConfig: null,
             progress: progress ?? new Progress<JSONMessage>(),
             cancellationToken: ct);
+
+        // Keep a deterministic arch-scoped local tag so pulling another architecture for the same
+        // upstream tag can never retag or overwrite this architecture's image reference.
+        var (repository, localTag) = BuildArchScopedImageRef(resolvedRef, normalizedArch);
+        await dockerClient.Images.TagImageAsync(
+            resolvedRef,
+            new ImageTagParameters { RepositoryName = repository, Tag = localTag },
+            ct);
     }
 
     public async Task<RuntimeEndpoint> StartAsync(InstanceSpec spec, CancellationToken ct = default)
     {
         await EnsureEnvironmentAsync(spec.Arch, ct);
 
-        if (!await IsImageReadyAsync(spec.ImageRef, ct))
-        {
-            await PullImageAsync(spec.ImageRef, spec.Arch, null, ct);
-        }
-
-        var resolvedImageRef = ResolveImageRef(spec.ImageRef);
-        var normalizedArch = NormalizeArch(spec.Arch);
+        var normalizedArch = ArchitectureNormalizer.Normalize(spec.Arch);
+        var imageForContainer = await EnsureImageAsync(spec.ImageRef, spec.Arch, ct);
         var artifactHostPath = string.IsNullOrWhiteSpace(spec.ArtifactHostPath)
             ? Path.Combine(_options.ArtifactsDir, spec.InstanceId)
             : Path.GetFullPath(spec.ArtifactHostPath);
@@ -203,15 +278,16 @@ public sealed class DockerUserModeProvider(
             : new List<string> { "/bin/sh", "-c", spec.EntryCommand };
 
         var proxyEnv = BuildContainerProxyEnv();
+        List<string> env = [.. proxyEnv, .. CacheEnvironmentVariables];
 
         var createParams = new CreateContainerParameters
         {
             Name = $"qdock-{spec.InstanceId}",
-            Image = resolvedImageRef,
+            Image = imageForContainer,
             Platform = $"linux/{normalizedArch}",
             WorkingDir = "/workspace",
             Cmd = cmd,
-            Env = proxyEnv.Count > 0 ? proxyEnv : null,
+            Env = env,
             Tty = true,
             OpenStdin = true,
             Labels = new Dictionary<string, string>
@@ -225,18 +301,52 @@ public sealed class DockerUserModeProvider(
             {
                 Mounts = mounts,
                 ExtraHosts = proxyEnv.Count > 0 ? ["host.docker.internal:host-gateway"] : null,
+                Init = true,
                 NanoCPUs = spec.CpuCores * 1_000_000_000L,
                 Memory = spec.MemoryMb * 1024L * 1024L
             }
         };
 
         var created = await dockerClient.Containers.CreateContainerAsync(createParams, ct);
-        await dockerClient.Containers.StartContainerAsync(created.ID, new ContainerStartParameters(), ct);
+        try
+        {
+            var started = await dockerClient.Containers.StartContainerAsync(
+                created.ID,
+                new ContainerStartParameters(),
+                ct);
+            if (!started)
+            {
+                throw new InvalidOperationException(
+                    $"Docker failed to start container {created.ID} for instance {spec.InstanceId}.");
+            }
+        }
+        catch
+        {
+            // Never leak an orphan container when the start call fails or is cancelled.
+            await RemoveContainerQuietlyAsync(created.ID, "instance");
+            throw;
+        }
 
         logger.LogInformation("Started user-mode container {ContainerId} for instance {InstanceId} ({Arch})",
             created.ID, spec.InstanceId, normalizedArch);
 
         return new RuntimeEndpoint(created.ID, null, null, null);
+    }
+
+    public async Task<bool> StartExistingAsync(RuntimeEndpoint endpoint, CancellationToken ct = default)
+    {
+        try
+        {
+            var started = await dockerClient.Containers.StartContainerAsync(
+                endpoint.ContainerId,
+                new ContainerStartParameters(),
+                ct);
+            return started || await ProbeReadyAsync(endpoint, ct);
+        }
+        catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
     }
 
     public async Task<bool> ProbeReadyAsync(RuntimeEndpoint endpoint, CancellationToken ct = default)
@@ -289,6 +399,113 @@ public sealed class DockerUserModeProvider(
         catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
         {
             // Already removed.
+        }
+    }
+
+    private async Task<string> EnsureImageAsync(string imageRef, string arch, CancellationToken ct)
+    {
+        var normalizedArch = ArchitectureNormalizer.Normalize(arch);
+        var resolvedRef = ResolveImageRef(imageRef);
+        var (repository, tag) = BuildArchScopedImageRef(resolvedRef, normalizedArch);
+        var archScopedRef = $"{repository}:{tag}";
+
+        if (await ImageExistsAsync(archScopedRef, ct))
+        {
+            return archScopedRef;
+        }
+
+        // A single-architecture image pulled manually for the matching platform can be reused as-is.
+        if (await IsImageArchReadyAsync(resolvedRef, normalizedArch, ct))
+        {
+            await dockerClient.Images.TagImageAsync(
+                resolvedRef,
+                new ImageTagParameters { RepositoryName = repository, Tag = tag },
+                ct);
+            return archScopedRef;
+        }
+
+        // PullImageAsync pulls with Platform=linux/{arch} and tags the result with the arch-scoped tag.
+        await PullImageAsync(imageRef, arch, null, ct);
+
+        if (!await ImageExistsAsync(archScopedRef, ct))
+        {
+            throw new InvalidOperationException(
+                $"Image '{resolvedRef}' is not available for platform linux/{normalizedArch}.");
+        }
+
+        return archScopedRef;
+    }
+
+    private async Task<bool> ImageExistsAsync(string imageRef, CancellationToken ct)
+    {
+        try
+        {
+            await dockerClient.Images.InspectImageAsync(imageRef, ct);
+            return true;
+        }
+        catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> IsImageArchReadyAsync(string imageRef, string normalizedArch, CancellationToken ct)
+    {
+        try
+        {
+            var inspect = await dockerClient.Images.InspectImageAsync(imageRef, ct);
+            var architectureMatches = string.Equals(
+                ArchitectureNormalizer.Normalize(inspect.Architecture ?? string.Empty),
+                normalizedArch,
+                StringComparison.Ordinal);
+            var osMatches = string.IsNullOrEmpty(inspect.Os) ||
+                inspect.Os.Equals("linux", StringComparison.OrdinalIgnoreCase);
+            return architectureMatches && osMatches;
+        }
+        catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsBinfmtHandlerRegistered(string binfmtPath)
+    {
+        try
+        {
+            if (!File.Exists(binfmtPath))
+            {
+                return false;
+            }
+
+            var lines = File.ReadAllLines(binfmtPath);
+            var enabled = lines.Any(line => line.Trim().Equals("enabled", StringComparison.OrdinalIgnoreCase));
+            var fixBinary = lines.Any(line =>
+                line.TrimStart().StartsWith("flags:", StringComparison.OrdinalIgnoreCase) &&
+                line.Contains('F'));
+            return enabled && fixBinary;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private async Task RemoveContainerQuietlyAsync(string containerId, string purpose)
+    {
+        try
+        {
+            await dockerClient.Containers.RemoveContainerAsync(
+                containerId,
+                new ContainerRemoveParameters { Force = true },
+                CancellationToken.None);
+        }
+        catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            // Already removed.
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to remove {Purpose} container {ContainerId}", purpose, containerId);
         }
     }
 
@@ -361,18 +578,58 @@ public sealed class DockerUserModeProvider(
         var other => other.ToString().ToLowerInvariant()
     };
 
-    private static string NormalizeArch(string arch) => arch.Trim().ToLowerInvariant() switch
+    private static (string Repository, string Tag) BuildArchScopedImageRef(string resolvedRef, string normalizedArch)
     {
-        "aarch64" or "arm64" => "arm64",
-        "x86_64" or "amd64" => "amd64",
-        "riscv64" => "riscv64",
-        "mips64le" or "mips64el" => "mips64le",
-        "loong64" or "loongarch64" => "loong64",
-        var other => other
-    };
+        string fromImage;
+        string tagPart;
+
+        var atIndex = resolvedRef.IndexOf('@');
+        if (atIndex >= 0)
+        {
+            fromImage = resolvedRef[..atIndex];
+            var digest = resolvedRef[(atIndex + 1)..];
+            var colon = digest.IndexOf(':');
+            var hex = colon >= 0 ? digest[(colon + 1)..] : digest;
+            tagPart = "digest-" + (hex.Length > 16 ? hex[..16] : hex);
+        }
+        else
+        {
+            (fromImage, tagPart) = SplitImageRef(resolvedRef);
+        }
+
+        var repository = SanitizeRepository(fromImage);
+        var tag = SanitizeTag(tagPart);
+        return ($"{LocalImageRepositoryPrefix}/{normalizedArch}/{repository}", tag);
+    }
+
+    private static string SanitizeRepository(string value)
+    {
+        var chars = value
+            .ToLowerInvariant()
+            .Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '/' ? c : '-')
+            .ToArray();
+        var sanitized = new string(chars).Trim('/');
+        return string.IsNullOrEmpty(sanitized) ? "image" : sanitized;
+    }
+
+    private static string SanitizeTag(string value)
+    {
+        var chars = value
+            .Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' ? c : '-')
+            .ToArray();
+        var sanitized = new string(chars).TrimStart('.', '-');
+        return string.IsNullOrEmpty(sanitized) ? "latest" : sanitized;
+    }
 
     private static (string FromImage, string Tag) SplitImageRef(string imageRef)
     {
+        // Digest-pinned references (repo@sha256:...) pass the digest as the API "tag" parameter.
+        var atIndex = imageRef.IndexOf('@');
+        if (atIndex >= 0)
+        {
+            return (imageRef[..atIndex], imageRef[(atIndex + 1)..]);
+        }
+
         var lastColon = imageRef.LastIndexOf(':');
         var lastSlash = imageRef.LastIndexOf('/');
         if (lastColon > lastSlash)

@@ -16,15 +16,27 @@ let term: Terminal | null = null
 let fitAddon: FitAddon | null = null
 let ws: WebSocket | null = null
 let resizeObserver: ResizeObserver | null = null
+let resizeTimer: number | null = null
+let lastSentCols = 0
+let lastSentRows = 0
 const encoder = new TextEncoder()
-const decoder = new TextDecoder()
 
-function sendResize() {
+function sendResize(force = false) {
   if (!term || !fitAddon) return
   fitAddon.fit()
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
-  }
+  if (!ws || ws.readyState !== WebSocket.OPEN) return
+  if (!force && term.cols === lastSentCols && term.rows === lastSentRows) return
+  lastSentCols = term.cols
+  lastSentRows = term.rows
+  ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
+}
+
+function scheduleResize() {
+  if (resizeTimer !== null) return
+  resizeTimer = window.setTimeout(() => {
+    resizeTimer = null
+    sendResize()
+  }, 100)
 }
 
 function disconnect() {
@@ -46,6 +58,8 @@ function connect(instanceId: string) {
   if (!term) return
 
   term.reset()
+  lastSentCols = 0
+  lastSentRows = 0
   connState.value = 'connecting'
   const socket = new WebSocket(buildTtyWsUrl(instanceId))
   socket.binaryType = 'arraybuffer'
@@ -53,7 +67,7 @@ function connect(instanceId: string) {
 
   socket.onopen = () => {
     connState.value = 'connected'
-    sendResize()
+    sendResize(true)
     term?.focus()
   }
 
@@ -109,12 +123,9 @@ onMounted(() => {
   })
 
   resizeObserver = new ResizeObserver(() => {
-    sendResize()
+    scheduleResize()
   })
   resizeObserver.observe(containerRef.value)
-
-  // Keep reference to decoder to avoid unused warning if needed later
-  void decoder
 
   connect(props.instanceId)
 })
@@ -129,6 +140,10 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  if (resizeTimer !== null) {
+    window.clearTimeout(resizeTimer)
+    resizeTimer = null
+  }
   disconnect()
   resizeObserver?.disconnect()
   term?.dispose()
@@ -138,7 +153,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="flex h-full flex-col bg-slate-950">
+  <div class="flex min-h-0 flex-1 flex-col bg-slate-950">
     <div class="flex items-center justify-between border-b border-slate-800 bg-slate-900/60 px-3 py-1.5 text-xs">
       <div class="flex items-center gap-2">
         <span
@@ -159,6 +174,6 @@ onBeforeUnmount(() => {
         重连终端
       </button>
     </div>
-    <div ref="containerRef" class="flex-1 overflow-hidden p-2" />
+    <div ref="containerRef" class="min-h-0 flex-1 overflow-hidden p-2" />
   </div>
 </template>

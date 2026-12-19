@@ -9,6 +9,11 @@ public static class QDockDbSeeder
     {
         await db.Database.EnsureCreatedAsync(ct);
 
+        // WAL is persisted in the database file; synchronous=NORMAL is applied per connection
+        // by SqliteConnectionPragmaInterceptor. Both PRAGMAs are harmless to repeat here.
+        await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL;", ct);
+        await db.Database.ExecuteSqlRawAsync("PRAGMA synchronous=NORMAL;", ct);
+
         var existingIds = await db.ImageTemplates
             .AsNoTracking()
             .Select(x => x.Id)
@@ -229,7 +234,7 @@ public static class QDockDbSeeder
             LibcType = "glibc",
             LibcVersion = "2.39",
             Mode = RuntimeMode.SystemModeDesktop,
-            ImageRef = Path.Combine("arm64", "ubuntu-24.04-desktop.qcow2"),
+            ImageRef = "arm64/ubuntu-24.04-desktop.qcow2",
             ShellPath = "/bin/bash",
             SupportsGui = true,
             DefaultCpu = 4,
