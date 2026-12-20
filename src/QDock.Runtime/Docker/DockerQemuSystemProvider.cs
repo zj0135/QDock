@@ -45,6 +45,9 @@ public sealed partial class DockerQemuSystemProvider(
     private static readonly HashSet<string> SupportedArchitectures =
         new(StringComparer.Ordinal) { "arm64", "riscv64", "mips64le", "loong64" };
 
+    public static bool IsArchitectureSupported(string arch) =>
+        SupportedArchitectures.Contains(ArchitectureNormalizer.Normalize(arch));
+
     private static readonly HashSet<string> UnhealthyVmStatuses =
         new(StringComparer.OrdinalIgnoreCase) { "shutdown", "internal-error", "io-error", "guest-panicked" };
 

@@ -16,6 +16,7 @@ public static class WorkerServiceCollectionExtensions
         services.AddHostedService(sp => sp.GetRequiredService<ReadinessProbeService>());
         services.AddHostedService<IdleReaperService>();
         services.AddHostedService<DockerEventListenerService>();
+        services.AddHostedService<HostMetricsService>();
 
         return services;
     }

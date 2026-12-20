@@ -109,6 +109,7 @@ const serialLogBuffers = ref<Record<string, SerialLogBuffer>>({})
 const jobArtifactsMap = ref<Record<string, ArtifactItem[]>>({})
 
 const signalrState = ref<RealtimeConnectionState>('disconnected')
+const hostMetrics = ref<HostMetricsUpdatedEvent | null>(null)
 const errorMessage = ref<string | null>(null)
 const toasts = ref<ToastItem[]>([])
 
@@ -249,6 +250,51 @@ const activeJobArtifacts = computed<ArtifactItem[]>(() => {
 const runningInstanceCount = computed(
   () => instances.value.filter((i) => i.status === 3).length
 )
+
+// 与后端 HostQuotaGuard 活跃口径一致：Provisioning / Starting / Running / Stopping
+const activeInstanceCount = computed(
+  () => instances.value.filter((i) => i.status === 1 || i.status === 2 || i.status === 3 || i.status === 4).length
+)
+
+const hostMetricsDisplay = computed(() => {
+  const m = hostMetrics.value
+  if (!m) return null
+  const cpu = Math.min(100, Math.max(0, m.cpuUsage))
+  const totalMb = Math.max(0, m.memTotalMb)
+  const usedMb = totalMb > 0 ? Math.min(totalMb, Math.max(0, m.memUsedMb)) : 0
+  const availMb = Math.max(0, totalMb - usedMb)
+  const availRatio = totalMb > 0 ? availMb / totalMb : 1
+  const usedRatio = totalMb > 0 ? usedMb / totalMb : 0
+  const totalGb = (totalMb / 1024).toFixed(1)
+  const usedGb = (usedMb / 1024).toFixed(1)
+  const availGb = (availMb / 1024).toFixed(1)
+  const usedPct = (usedRatio * 100).toFixed(1)
+
+  let cpuClass = 'border-slate-700/80 bg-slate-800/70 text-slate-300'
+  if (cpu >= 90) {
+    cpuClass = 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+  } else if (cpu >= 75) {
+    cpuClass = 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+  }
+
+  let memClass = 'border-slate-700/80 bg-slate-800/70 text-slate-300'
+  if (totalMb > 0 && availRatio < 0.05) {
+    memClass = 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+  } else if (totalMb > 0 && availRatio < 0.15) {
+    memClass = 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+  }
+
+  return {
+    cpuText: `CPU ${cpu.toFixed(1)}%`,
+    cpuClass,
+    cpuTitle: `宿主机 CPU 使用率：${cpu.toFixed(1)}%（每 3 秒采样）`,
+    memText: totalMb > 0 ? `内存余量 ${availGb} / ${totalGb} GB` : '内存余量 —',
+    memClass,
+    memTitle: totalMb > 0
+      ? `宿主机内存：已用 ${usedGb} / ${totalGb} GB（${usedPct}%），可用余量 ${availGb} GB`
+      : '未能读取宿主机内存总量'
+  }
+})
 
 const activeBuildCount = computed(
   () => buildJobs.value.filter((j) => isBuildJobActive(j.status)).length
@@ -734,6 +780,14 @@ function selectTemplate(tpl: ImageTemplate) {
   cpuCores.value = tpl.defaultCpu
   memoryMb.value = tpl.defaultMemoryMb
   void refreshTemplateStatus(tpl.id)
+}
+
+function handleTemplateSelect(event: Event) {
+  const id = (event.target as HTMLSelectElement).value
+  const tpl = filteredTemplates.value.find((t) => t.id === id)
+  if (tpl) {
+    selectTemplate(tpl)
+  }
 }
 
 function selectInstance(id: string) {
@@ -1223,7 +1277,14 @@ function handleBuildJobStatusChanged(evt: BuildJobStatusChangedEvent) {
 }
 
 function handleHostMetricsUpdated(evt: HostMetricsUpdatedEvent) {
-  console.debug('[signalr] HostMetricsUpdated', evt.cpuUsage, evt.memUsedMb, evt.memTotalMb)
+  if (
+    !Number.isFinite(evt.cpuUsage) ||
+    !Number.isFinite(evt.memUsedMb) ||
+    !Number.isFinite(evt.memTotalMb)
+  ) {
+    return
+  }
+  hostMetrics.value = evt
 }
 
 function syncRealtimeState() {
@@ -1341,11 +1402,11 @@ onBeforeUnmount(() => {
 <template>
   <div class="flex h-screen flex-col bg-slate-950 text-slate-100">
     <!-- Top Header -->
-    <header class="flex h-12 shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900/80 px-4">
-      <div class="flex items-center gap-3">
+    <header class="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/80 px-4 py-1.5">
+      <div class="flex min-w-0 items-center gap-3">
         <button
           type="button"
-          class="flex h-7 w-7 items-center justify-center rounded border border-slate-700 bg-slate-800/80 text-slate-300 transition hover:bg-slate-700 hover:text-white"
+          class="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-slate-700 bg-slate-800/80 text-slate-300 transition hover:bg-slate-700 hover:text-white"
           :title="sidebarOpen ? '折叠左侧面板' : '展开左侧面板'"
           @click="sidebarOpen = !sidebarOpen"
         >
@@ -1363,26 +1424,68 @@ onBeforeUnmount(() => {
             />
           </svg>
         </button>
-        <span class="text-base font-semibold tracking-tight text-sky-400">QDock</span>
-        <span class="rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-400">
+        <span class="shrink-0 text-base font-semibold tracking-tight text-sky-400">QDock</span>
+        <span class="hidden whitespace-nowrap rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-400 xl:inline">
           多架构仿真与交叉打包工作台
         </span>
       </div>
-      <div class="flex items-center gap-2.5 text-xs">
+      <div class="flex flex-wrap items-center justify-end gap-2 text-xs">
+        <!-- Host Resource Metrics -->
+        <template v-if="hostMetricsDisplay">
+          <div
+            class="whitespace-nowrap rounded-full border px-2.5 py-1 font-mono tabular-nums"
+            :class="hostMetricsDisplay.cpuClass"
+            :title="hostMetricsDisplay.cpuTitle"
+          >
+            {{ hostMetricsDisplay.cpuText }}
+          </div>
+          <div
+            class="whitespace-nowrap rounded-full border px-2.5 py-1 font-mono tabular-nums"
+            :class="hostMetricsDisplay.memClass"
+            :title="hostMetricsDisplay.memTitle"
+          >
+            {{ hostMetricsDisplay.memText }}
+          </div>
+        </template>
+        <div
+          v-else
+          class="whitespace-nowrap rounded-full border border-slate-800 bg-slate-900/70 px-2.5 py-1 text-slate-400"
+          title="等待服务端推送宿主机 CPU 与内存指标（每 3 秒更新）"
+        >
+          监控等待中
+        </div>
+
+        <!-- Active Instance Count -->
+        <div
+          class="flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 font-mono tabular-nums"
+          :class="
+            activeInstanceCount > 0
+              ? 'border-sky-500/35 bg-sky-500/10 text-sky-300'
+              : 'border-slate-700/80 bg-slate-800/70 text-slate-300'
+          "
+          :title="`活跃实例（Provisioning / Starting / Running / Stopping）：${activeInstanceCount}，当前运行中：${runningInstanceCount}，未销毁总数：${instances.length}`"
+        >
+          <span
+            class="h-1.5 w-1.5 rounded-full"
+            :class="activeInstanceCount > 0 ? 'bg-sky-400' : 'bg-slate-500'"
+          />
+          <span>{{ instances.length > 0 ? `活跃 ${activeInstanceCount}/${instances.length}` : '活跃 0' }}</span>
+        </div>
+
         <!-- SignalR Connection Status -->
         <div
-          class="flex items-center gap-1.5 rounded-full border px-2.5 py-1"
+          class="flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1"
           :class="signalrBadge.pillClass"
           title="SignalR 工作区实时事件推送状态"
         >
-          <span class="h-2 w-2 rounded-full" :class="signalrBadge.dotClass" />
+          <span class="h-2 w-2 shrink-0 rounded-full" :class="signalrBadge.dotClass" />
           <span>{{ signalrBadge.label }}</span>
         </div>
 
         <!-- Docker Health -->
         <div
           v-if="health"
-          class="flex items-center gap-2 rounded-full border px-2.5 py-1"
+          class="flex items-center gap-2 whitespace-nowrap rounded-full border px-2.5 py-1"
           :class="
             health.docker.connected
               ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
@@ -1390,7 +1493,7 @@ onBeforeUnmount(() => {
           "
         >
           <span
-            class="h-2 w-2 rounded-full"
+            class="h-2 w-2 shrink-0 rounded-full"
             :class="health.docker.connected ? 'bg-emerald-400' : 'bg-amber-400'"
           />
           <span v-if="health.docker.connected">
@@ -1401,7 +1504,7 @@ onBeforeUnmount(() => {
 
         <button
           type="button"
-          class="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+          class="whitespace-nowrap rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-50"
           :disabled="loading"
           @click="refreshAll"
         >
@@ -1541,28 +1644,23 @@ onBeforeUnmount(() => {
 
             <!-- Arch selector -->
             <div class="mb-2.5">
-              <label class="mb-1 block text-xs text-slate-400">目标架构</label>
-              <div class="flex flex-wrap gap-1.5">
-                <button
-                  v-for="arch in availableArchs"
-                  :key="arch"
-                  type="button"
-                  class="rounded-md border px-2 py-0.5 text-xs font-medium uppercase transition"
-                  :class="
-                    selectedArch === arch
-                      ? 'border-sky-500 bg-sky-500/20 text-sky-300'
-                      : 'border-slate-700 bg-slate-800/70 text-slate-300 hover:border-slate-600'
-                  "
-                  @click="selectArch(arch)"
-                >
-                  {{ arch }}
-                </button>
-              </div>
+              <label for="instance-arch-select" class="mb-1 block text-xs text-slate-400">目标架构</label>
+              <select
+                id="instance-arch-select"
+                :value="selectedArch"
+                :disabled="availableArchs.length === 0"
+                class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none disabled:opacity-50"
+                @change="selectArch(($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="arch in availableArchs" :key="arch" :value="arch">
+                  {{ arch.toUpperCase() }}
+                </option>
+              </select>
             </div>
 
-            <!-- Template list with glibc/musl badges -->
+            <!-- Template selector with glibc/musl badge -->
             <div class="mb-2.5">
-              <label class="mb-1 block text-xs text-slate-400">
+              <label for="instance-template-select" class="mb-1 block text-xs text-slate-400">
                 {{ isSystemMode ? '桌面虚拟机模板（QCOW2 基础盘）' : '系统镜像（含 libc 版本）' }}
               </label>
               <div
@@ -1571,36 +1669,39 @@ onBeforeUnmount(() => {
               >
                 当前架构（{{ selectedArch.toUpperCase() }}）暂无可用的{{ isSystemMode ? '系统级桌面' : '用户级容器' }}模板
               </div>
-              <div v-else class="max-h-40 space-y-1.5 overflow-y-auto pr-1">
-                <button
-                  v-for="tpl in filteredTemplates"
-                  :key="tpl.id"
-                  type="button"
-                  class="flex w-full items-center justify-between rounded-md border px-2.5 py-2 text-left transition"
-                  :class="
-                    selectedTemplateId === tpl.id
-                      ? 'border-sky-500 bg-sky-500/15 text-slate-100'
-                      : 'border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700'
-                  "
-                  @click="selectTemplate(tpl)"
+              <template v-else>
+                <select
+                  id="instance-template-select"
+                  :value="selectedTemplateId"
+                  class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                  @change="handleTemplateSelect"
                 >
-                  <div class="min-w-0">
-                    <div class="truncate text-xs font-medium">{{ tpl.osName }} {{ tpl.osVersion }}</div>
-                    <div class="truncate font-mono text-[11px] text-slate-400">{{ tpl.imageRef }}</div>
-                  </div>
+                  <option v-for="tpl in filteredTemplates" :key="tpl.id" :value="tpl.id">
+                    {{ tpl.osName }} {{ tpl.osVersion }}
+                    {{ tpl.libcType && tpl.libcVersion ? `(${tpl.libcType} ${tpl.libcVersion})` : '' }} —
+                    {{ tpl.imageRef }}
+                  </option>
+                </select>
+                <div
+                  v-if="selectedTemplate"
+                  class="mt-1 flex items-center justify-between gap-2 text-[10px]"
+                >
+                  <span class="truncate font-mono text-slate-500" :title="selectedTemplate.imageRef">
+                    {{ selectedTemplate.imageRef }}
+                  </span>
                   <span
-                    v-if="tpl.libcType && tpl.libcVersion"
-                    class="ml-2 shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px]"
+                    v-if="selectedTemplate.libcType && selectedTemplate.libcVersion"
+                    class="shrink-0 rounded px-1.5 py-0.5 font-mono"
                     :class="
-                      tpl.libcType === 'glibc'
+                      selectedTemplate.libcType === 'glibc'
                         ? 'bg-indigo-500/20 text-indigo-300'
                         : 'bg-teal-500/20 text-teal-300'
                     "
                   >
-                    {{ tpl.libcType }} {{ tpl.libcVersion }}
+                    {{ selectedTemplate.libcType }} {{ selectedTemplate.libcVersion }}
                   </span>
-                </button>
-              </div>
+                </div>
+              </template>
             </div>
 
             <!-- Template image / base disk readiness -->

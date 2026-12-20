@@ -9,6 +9,8 @@ using QDock.Core.Persistence;
 
 namespace QDock.Core.Orchestration;
 
+public readonly record struct HostMemoryUsage(double UsedMb, double TotalMb);
+
 public sealed record QuotaEvaluation(
     bool Allowed,
     long ActiveMemoryMb,
@@ -217,6 +219,8 @@ public sealed class HostQuotaGuard(
             .ToListAsync(ct);
     }
 
+    private const double BytesPerMb = 1024d * 1024d;
+
     /// <summary>
     /// 跨平台获取宿主机物理内存总量（MB）：Linux 读取 /proc/meminfo 并结合 .NET cgroup 感知视图取较小值，
     /// Windows 调用 GlobalMemoryStatusEx，失败时回退 GC 视图。
@@ -228,51 +232,188 @@ public sealed class HostQuotaGuard(
 
         if (OperatingSystem.IsLinux())
         {
-            var linuxTotal = TryReadLinuxMemTotalMb();
-            if (linuxTotal is > 0)
+            var memInfo = TryReadLinuxMemInfo();
+            if (memInfo?.TotalKb is > 0 and var totalKb)
             {
-                return gcTotalMb > 0 ? Math.Min(linuxTotal.Value, gcTotalMb) : linuxTotal.Value;
+                var linuxTotalMb = totalKb / 1024L;
+                return gcTotalMb > 0 ? Math.Min(linuxTotalMb, gcTotalMb) : linuxTotalMb;
             }
         }
         else if (OperatingSystem.IsWindows())
         {
-            var windowsTotal = TryReadWindowsTotalMemoryMb();
-            if (windowsTotal is > 0)
+            var windowsMemory = TryReadWindowsMemory();
+            if (windowsMemory is { TotalBytes: > 0 })
             {
-                return windowsTotal.Value;
+                return (long)(windowsMemory.Value.TotalBytes / (1024UL * 1024UL));
             }
         }
 
         return gcTotalMb;
     }
 
-    private static long? TryReadLinuxMemTotalMb()
+    /// <summary>
+    /// 跨平台采集宿主机当前内存使用量与总量（MB，保留 1 位小数，保证 0 &lt;= UsedMb &lt;= TotalMb）。
+    /// </summary>
+    public static HostMemoryUsage DetectHostMemoryUsage()
+    {
+        var gcInfo = GC.GetGCMemoryInfo();
+        var gcTotalBytes = gcInfo.TotalAvailableMemoryBytes;
+        var gcTotalMb = gcTotalBytes > 0 ? gcTotalBytes / BytesPerMb : 0d;
+
+        if (OperatingSystem.IsLinux())
+        {
+            var memInfo = TryReadLinuxMemInfo();
+            if (memInfo is { TotalKb: > 0, AvailableKb: not null and >= 0 } info)
+            {
+                var hostTotalMb = info.TotalKb / 1024d;
+                var hostAvailMb = Math.Clamp(info.AvailableKb.Value / 1024d, 0d, hostTotalMb);
+                var hostUsedMb = hostTotalMb - hostAvailMb;
+
+                // 容器存在 cgroup 内存上限时，优先按 cgroup 上限与当前用量计算，避免出现已用大于总量的失真。
+                if (gcTotalMb > 0d && gcTotalMb < hostTotalMb - 1d)
+                {
+                    var cgroupUsageBytes = TryReadLinuxCgroupMemoryUsageBytes();
+                    var usedMb = cgroupUsageBytes is >= 0
+                        ? cgroupUsageBytes.Value / BytesPerMb
+                        : hostUsedMb;
+                    return NormalizeMemoryUsage(usedMb, gcTotalMb);
+                }
+
+                return NormalizeMemoryUsage(hostUsedMb, hostTotalMb);
+            }
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            var windowsMemory = TryReadWindowsMemory();
+            if (windowsMemory is { TotalBytes: > 0 } mem)
+            {
+                var usedBytes = mem.TotalBytes > mem.AvailBytes ? mem.TotalBytes - mem.AvailBytes : 0UL;
+                return NormalizeMemoryUsage(usedBytes / BytesPerMb, mem.TotalBytes / BytesPerMb);
+            }
+        }
+
+        if (gcTotalBytes <= 0)
+        {
+            return new HostMemoryUsage(0d, 0d);
+        }
+
+        var fallbackUsedBytes = gcInfo.MemoryLoadBytes > 0 ? gcInfo.MemoryLoadBytes : Environment.WorkingSet;
+        return NormalizeMemoryUsage(fallbackUsedBytes / BytesPerMb, gcTotalMb);
+    }
+
+    private static HostMemoryUsage NormalizeMemoryUsage(double usedMb, double totalMb)
+    {
+        if (!double.IsFinite(totalMb) || totalMb <= 0d)
+        {
+            return new HostMemoryUsage(0d, 0d);
+        }
+
+        var roundedTotal = Math.Round(totalMb, 1);
+        var safeUsed = double.IsFinite(usedMb) ? usedMb : 0d;
+        var roundedUsed = Math.Round(Math.Clamp(safeUsed, 0d, roundedTotal), 1);
+        return new HostMemoryUsage(roundedUsed, roundedTotal);
+    }
+
+    private readonly record struct LinuxMemInfo(long TotalKb, long? AvailableKb);
+
+    private static LinuxMemInfo? TryReadLinuxMemInfo()
     {
         try
         {
+            long? memTotalKb = null;
+            long? memAvailableKb = null;
+            long? memFreeKb = null;
+            long? buffersKb = null;
+            long? cachedKb = null;
+
             foreach (var line in File.ReadLines("/proc/meminfo"))
             {
-                if (!line.StartsWith("MemTotal:", StringComparison.Ordinal))
+                if (TryParseMemInfoKb(line, "MemTotal:", out var total))
                 {
-                    continue;
+                    memTotalKb = total;
                 }
-
-                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length >= 2 && long.TryParse(parts[1], out var kilobytes) && kilobytes > 0)
+                else if (TryParseMemInfoKb(line, "MemAvailable:", out var available))
                 {
-                    return kilobytes / 1024L;
+                    memAvailableKb = available;
+                }
+                else if (TryParseMemInfoKb(line, "MemFree:", out var free))
+                {
+                    memFreeKb = free;
+                }
+                else if (TryParseMemInfoKb(line, "Buffers:", out var buffers))
+                {
+                    buffersKb = buffers;
+                }
+                else if (TryParseMemInfoKb(line, "Cached:", out var cached))
+                {
+                    cachedKb = cached;
                 }
             }
+
+            if (memTotalKb is not > 0)
+            {
+                return null;
+            }
+
+            var resolvedAvailableKb = memAvailableKb
+                ?? (memFreeKb.HasValue ? memFreeKb.Value + (buffersKb ?? 0L) + (cachedKb ?? 0L) : null);
+
+            return new LinuxMemInfo(memTotalKb.Value, resolvedAvailableKb);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // Fall back to GC memory info.
+            return null;
+        }
+    }
+
+    private static bool TryParseMemInfoKb(string line, string prefix, out long kilobytes)
+    {
+        kilobytes = 0;
+        if (!line.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length >= 2 && long.TryParse(parts[1], out kilobytes) && kilobytes >= 0;
+    }
+
+    private static long? TryReadLinuxCgroupMemoryUsageBytes()
+    {
+        string[] paths =
+        [
+            "/sys/fs/cgroup/memory.current",
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes"
+        ];
+
+        foreach (var path in paths)
+        {
+            try
+            {
+                if (!File.Exists(path))
+                {
+                    continue;
+                }
+
+                var raw = File.ReadAllText(path).Trim();
+                if (long.TryParse(raw, out var bytes) && bytes >= 0)
+                {
+                    return bytes;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Ignore unreadable cgroup file and try the next candidate.
+            }
         }
 
         return null;
     }
 
-    private static long? TryReadWindowsTotalMemoryMb()
+    private readonly record struct WindowsMemoryValues(ulong TotalBytes, ulong AvailBytes);
+
+    private static WindowsMemoryValues? TryReadWindowsMemory()
     {
         try
         {
@@ -282,7 +423,7 @@ public sealed class HostQuotaGuard(
                 return null;
             }
 
-            return (long)(status.TotalPhys / (1024UL * 1024UL));
+            return new WindowsMemoryValues(status.TotalPhys, status.AvailPhys);
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {

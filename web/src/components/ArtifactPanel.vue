@@ -76,37 +76,20 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <!-- Arch Pills -->
+      <!-- Arch Filter -->
       <div class="mb-2.5">
-        <label class="mb-1 block text-xs text-slate-400">按架构筛选</label>
-        <div class="flex flex-wrap gap-1.5">
-          <button
-            type="button"
-            class="rounded-md border px-2 py-0.5 text-xs font-medium transition"
-            :class="
-              selectedArch === ''
-                ? 'border-sky-500 bg-sky-500/20 text-sky-300'
-                : 'border-slate-700 bg-slate-800/70 text-slate-300 hover:border-slate-600'
-            "
-            @click="emit('update:selectedArch', '')"
-          >
-            全部
-          </button>
-          <button
-            v-for="arch in availableArchs"
-            :key="arch"
-            type="button"
-            class="rounded-md border px-2 py-0.5 text-xs font-medium uppercase transition"
-            :class="
-              selectedArch === arch
-                ? 'border-sky-500 bg-sky-500/20 text-sky-300'
-                : 'border-slate-700 bg-slate-800/70 text-slate-300 hover:border-slate-600'
-            "
-            @click="emit('update:selectedArch', arch)"
-          >
-            {{ arch }}
-          </button>
-        </div>
+        <label for="artifact-arch-filter" class="mb-1 block text-xs text-slate-400">按架构筛选</label>
+        <select
+          id="artifact-arch-filter"
+          :value="selectedArch"
+          class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+          @change="emit('update:selectedArch', ($event.target as HTMLSelectElement).value)"
+        >
+          <option value="">全部</option>
+          <option v-for="arch in availableArchs" :key="arch" :value="arch">
+            {{ arch.toUpperCase() }}
+          </option>
+        </select>
       </div>
 
       <!-- Build Job ID Filter -->

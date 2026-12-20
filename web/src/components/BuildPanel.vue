@@ -186,23 +186,18 @@ function statusBadgeClass(status: BuildJobStatus): string {
 
       <!-- Arch Selector -->
       <div class="mb-2.5">
-        <label class="mb-1 block text-xs text-slate-400">目标架构</label>
-        <div class="flex flex-wrap gap-1.5">
-          <button
-            v-for="arch in availableArchs"
-            :key="arch"
-            type="button"
-            class="rounded-md border px-2 py-0.5 text-xs font-medium uppercase transition"
-            :class="
-              selectedArch === arch
-                ? 'border-sky-500 bg-sky-500/20 text-sky-300'
-                : 'border-slate-700 bg-slate-800/70 text-slate-300 hover:border-slate-600'
-            "
-            @click="selectArch(arch)"
-          >
-            {{ arch }}
-          </button>
-        </div>
+        <label for="build-arch-select" class="mb-1 block text-xs text-slate-400">目标架构</label>
+        <select
+          id="build-arch-select"
+          :value="selectedArch"
+          :disabled="availableArchs.length === 0"
+          class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none disabled:opacity-50"
+          @change="selectArch(($event.target as HTMLSelectElement).value)"
+        >
+          <option v-for="arch in availableArchs" :key="arch" :value="arch">
+            {{ arch.toUpperCase() }}
+          </option>
+        </select>
       </div>
 
       <!-- Template Selector -->

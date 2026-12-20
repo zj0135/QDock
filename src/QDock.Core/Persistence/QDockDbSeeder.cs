@@ -239,6 +239,54 @@ public static class QDockDbSeeder
             SupportsGui = true,
             DefaultCpu = 4,
             DefaultMemoryMb = 4096
+        },
+        new()
+        {
+            Id = "riscv64-ubuntu-2404-desktop",
+            Name = "Ubuntu 24.04 Desktop (RISC-V64 · glibc 2.39)",
+            Arch = "riscv64",
+            OsName = "Ubuntu Desktop",
+            OsVersion = "24.04",
+            LibcType = "glibc",
+            LibcVersion = "2.39",
+            Mode = RuntimeMode.SystemModeDesktop,
+            ImageRef = "riscv64/ubuntu-24.04-desktop.qcow2",
+            ShellPath = "/bin/bash",
+            SupportsGui = true,
+            DefaultCpu = 4,
+            DefaultMemoryMb = 4096
+        },
+        new()
+        {
+            Id = "mips64le-debian-12-desktop",
+            Name = "Debian 12 Desktop (MIPS64LE · glibc 2.36)",
+            Arch = "mips64le",
+            OsName = "Debian Desktop",
+            OsVersion = "12",
+            LibcType = "glibc",
+            LibcVersion = "2.36",
+            Mode = RuntimeMode.SystemModeDesktop,
+            ImageRef = "mips64le/debian-12-desktop.qcow2",
+            ShellPath = "/bin/bash",
+            SupportsGui = true,
+            DefaultCpu = 4,
+            DefaultMemoryMb = 2048
+        },
+        new()
+        {
+            Id = "loong64-debian-12-desktop",
+            Name = "Debian 12 Desktop (LoongArch64 · glibc 2.36)",
+            Arch = "loong64",
+            OsName = "Debian Desktop",
+            OsVersion = "12",
+            LibcType = "glibc",
+            LibcVersion = "2.36",
+            Mode = RuntimeMode.SystemModeDesktop,
+            ImageRef = "loong64/debian-12-desktop.qcow2",
+            ShellPath = "/bin/bash",
+            SupportsGui = true,
+            DefaultCpu = 4,
+            DefaultMemoryMb = 4096
         }
     ];
 }

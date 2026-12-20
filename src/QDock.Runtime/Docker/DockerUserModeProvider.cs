@@ -36,6 +36,22 @@ public sealed class DockerUserModeProvider(
     private const string BinfmtImageRef = "tonistiigi/binfmt:latest";
     private const string LocalImageRepositoryPrefix = "qdock-local";
 
+    private static readonly HashSet<string> SupportedArchitectures =
+        new(StringComparer.Ordinal) { "amd64", "arm64", "riscv64", "mips64le", "loong64" };
+
+    private static string ValidateSupportedArchitecture(string arch)
+    {
+        var normalizedArch = ArchitectureNormalizer.Normalize(arch);
+        if (!SupportedArchitectures.Contains(normalizedArch))
+        {
+            throw new NotSupportedException(
+                $"User-mode build track does not support architecture '{normalizedArch}'. " +
+                "Supported architectures: amd64, arm64, riscv64, mips64le, loong64.");
+        }
+
+        return normalizedArch;
+    }
+
     private static readonly string[] CacheEnvironmentVariables =
     [
         "XDG_CACHE_HOME=/workspace/.cache",
@@ -54,7 +70,7 @@ public sealed class DockerUserModeProvider(
 
     public async Task EnsureEnvironmentAsync(string arch, CancellationToken ct = default)
     {
-        var normalizedArch = ArchitectureNormalizer.Normalize(arch);
+        var normalizedArch = ValidateSupportedArchitecture(arch);
         var hostArch = GetHostArch();
         if (normalizedArch == hostArch)
         {
@@ -197,7 +213,7 @@ public sealed class DockerUserModeProvider(
 
     public async Task<bool> IsImageReadyAsync(string imageRef, string arch, CancellationToken ct = default)
     {
-        var normalizedArch = ArchitectureNormalizer.Normalize(arch);
+        var normalizedArch = ValidateSupportedArchitecture(arch);
         var resolvedRef = ResolveImageRef(imageRef);
         var (repository, tag) = BuildArchScopedImageRef(resolvedRef, normalizedArch);
         var archScopedRef = $"{repository}:{tag}";
@@ -219,7 +235,7 @@ public sealed class DockerUserModeProvider(
         IProgress<JSONMessage>? progress = null,
         CancellationToken ct = default)
     {
-        var normalizedArch = ArchitectureNormalizer.Normalize(arch);
+        var normalizedArch = ValidateSupportedArchitecture(arch);
         var resolvedRef = ResolveImageRef(imageRef);
         var (fromImage, tag) = SplitImageRef(resolvedRef);
         var platform = $"linux/{normalizedArch}";

@@ -1,7 +1,5 @@
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Options;
 using QDock.Api.Services;
-using QDock.Core.Configuration;
 using QDock.Core.Domain;
 using QDock.Core.Persistence;
 using QDock.Core.Runtime;
@@ -44,8 +42,8 @@ public static class TemplateEndpoints
             string id,
             QDockDbContext db,
             DockerUserModeProvider userModeProvider,
+            Qcow2DiskService diskService,
             TemplatePullService pullService,
-            IOptions<QDockOptions> options,
             CancellationToken ct) =>
         {
             var template = await db.ImageTemplates.AsNoTracking().FirstOrDefaultAsync(t => t.Id == id, ct);
@@ -87,9 +85,44 @@ public static class TemplateEndpoints
             }
             else
             {
-                var baseImagePath = ResolveDataRelativePath(options.Value.BaseImagesDir, template.ImageRef);
-                ready = File.Exists(baseImagePath);
-                detail = baseImagePath;
+                if (!DockerQemuSystemProvider.IsArchitectureSupported(template.Arch))
+                {
+                    var normalizedArch = ArchitectureNormalizer.Normalize(template.Arch);
+                    return Results.Ok(new
+                    {
+                        templateId = template.Id,
+                        mode = template.Mode,
+                        imageRef = template.ImageRef,
+                        ready = false,
+                        error = $"System-mode desktop track does not support architecture '{normalizedArch}' yet. Supported architectures: arm64, riscv64, mips64le, loong64.",
+                        pullStatus,
+                        pullProgress,
+                        pullMessage,
+                        pullError
+                    });
+                }
+
+                try
+                {
+                    var baseImage = diskService.ResolveBaseImage(template.ImageRef);
+                    ready = File.Exists(baseImage.HostPath);
+                    detail = baseImage.HostPath;
+                }
+                catch (ArgumentException ex)
+                {
+                    return Results.Ok(new
+                    {
+                        templateId = template.Id,
+                        mode = template.Mode,
+                        imageRef = template.ImageRef,
+                        ready = false,
+                        error = ex.Message,
+                        pullStatus,
+                        pullProgress,
+                        pullMessage,
+                        pullError
+                    });
+                }
             }
 
             return Results.Ok(new
@@ -136,21 +169,5 @@ public static class TemplateEndpoints
         });
 
         return group;
-    }
-
-    /// <summary>
-    /// Resolves a data-relative logical path (stored with POSIX separators in the database)
-    /// against a host root directory, tolerating legacy backslash-separated values.
-    /// </summary>
-    private static string ResolveDataRelativePath(string root, string relativePath)
-    {
-        var segments = relativePath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
-        var path = root;
-        foreach (var segment in segments)
-        {
-            path = Path.Combine(path, segment);
-        }
-
-        return path;
     }
 }
