@@ -5,9 +5,13 @@ using System.Text.Json;
 using Docker.DotNet;
 using Docker.DotNet.Models;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using QDock.Core.Configuration;
 using QDock.Core.Domain;
 using QDock.Core.Orchestration;
 using QDock.Core.Persistence;
+using Renci.SshNet;
+using Renci.SshNet.Common;
 
 namespace QDock.Api.Endpoints;
 
@@ -15,20 +19,14 @@ public static class TtyWebSocketEndpoint
 {
     private const int BufferSize = 16 * 1024;
     private const int MaxControlMessageBytes = 64 * 1024;
-    private static readonly TimeSpan ActivityFlushInterval = TimeSpan.FromSeconds(15);
+    private const string SshTerminalType = "xterm-256color";
+    private const uint SshInitialColumns = 120;
+    private const uint SshInitialRows = 36;
+    private const int SshBufferSize = 4096;
     private static readonly TimeSpan PumpShutdownTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(3);
 
     private sealed record ControlMessage(string? Type, int? Cols, int? Rows);
-
-    private sealed class ByteCounter
-    {
-        private long _value;
-
-        public long Value => Interlocked.Read(ref _value);
-
-        public void Add(int count) => Interlocked.Add(ref _value, count);
-    }
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -47,6 +45,7 @@ public static class TtyWebSocketEndpoint
         IDockerClient dockerClient,
         IServiceScopeFactory scopeFactory,
         ActiveSessionTracker activeSessions,
+        IOptions<QDockOptions> options,
         ILoggerFactory loggerFactory)
     {
         if (!context.WebSockets.IsWebSocketRequest)
@@ -68,6 +67,12 @@ public static class TtyWebSocketEndpoint
             return;
         }
 
+        if (instance.Mode == RuntimeMode.SystemModeDesktop)
+        {
+            await HandleSystemModeAsync(context, instance, scopeFactory, activeSessions, options.Value, loggerFactory);
+            return;
+        }
+
         if (instance.Status != InstanceStatus.Running || string.IsNullOrWhiteSpace(instance.ContainerId))
         {
             context.Response.StatusCode = StatusCodes.Status409Conflict;
@@ -77,8 +82,8 @@ public static class TtyWebSocketEndpoint
 
         if (instance.Mode != RuntimeMode.UserModeBuild)
         {
-            context.Response.StatusCode = StatusCodes.Status501NotImplemented;
-            await context.Response.WriteAsJsonAsync(new { error = "System-mode SSH TTY bridge is not yet implemented." });
+            context.Response.StatusCode = StatusCodes.Status409Conflict;
+            await context.Response.WriteAsJsonAsync(new { error = $"Instance '{instanceId}' has unsupported runtime mode '{instance.Mode}'." });
             return;
         }
 
@@ -142,44 +147,15 @@ public static class TtyWebSocketEndpoint
             using var sendLock = new SemaphoreSlim(1, 1);
             var ct = linkedCts.Token;
 
-            long lastTouchTicks = 0;
-            void TouchActivity()
-            {
-                var nowTicks = DateTimeOffset.UtcNow.Ticks;
-                var prev = Interlocked.Read(ref lastTouchTicks);
-                if (nowTicks - prev < ActivityFlushInterval.Ticks)
-                {
-                    return;
-                }
-
-                if (Interlocked.CompareExchange(ref lastTouchTicks, nowTicks, prev) == prev)
-                {
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            using var scope = scopeFactory.CreateScope();
-                            var scopedDb = scope.ServiceProvider.GetRequiredService<QDockDbContext>();
-                            await scopedDb.Instances
-                                .Where(i => i.Id == instanceId)
-                                .ExecuteUpdateAsync(s => s.SetProperty(i => i.LastActiveAt, DateTimeOffset.UtcNow));
-                        }
-                        catch
-                        {
-                            // Non-critical telemetry update.
-                        }
-                    });
-                }
-            }
-
-            TouchActivity();
+            var toucher = new ActivityToucher(scopeFactory, instanceId);
+            toucher.Touch();
             logger.LogInformation("TTY WebSocket attached to instance {InstanceId} (exec {ExecId})", instanceId, execId);
 
             var wsToContainerBytes = new ByteCounter();
             var containerToWsBytes = new ByteCounter();
 
-            var containerToWs = PumpContainerToWsAsync(stream, ws, sendLock, containerToWsBytes, TouchActivity, ct);
-            var wsToContainer = PumpWsToContainerAsync(ws, stream, dockerClient, execId, sendLock, wsToContainerBytes, TouchActivity, logger, ct);
+            var containerToWs = PumpContainerToWsAsync(stream, ws, sendLock, containerToWsBytes, toucher, ct);
+            var wsToContainer = PumpWsToContainerAsync(ws, stream, dockerClient, execId, sendLock, wsToContainerBytes, toucher, logger, ct);
 
             var completed = await Task.WhenAny(containerToWs, wsToContainer);
 
@@ -188,7 +164,7 @@ public static class TtyWebSocketEndpoint
                 // Container PTY ended (e.g. the user typed `exit`). Send a graceful close frame before
                 // cancelling the receive pump: cancelling ReceiveAsync aborts the WebSocket (client sees 1006).
                 using var closeCts = new CancellationTokenSource(CloseTimeout);
-                await TryCloseOutputAsync(ws, sendLock, closeCts.Token);
+                await WebSocketProxyHelpers.TryCloseOutputAsync(ws, sendLock, closeCts.Token);
             }
 
             await linkedCts.CancelAsync();
@@ -238,7 +214,7 @@ public static class TtyWebSocketEndpoint
             if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
             {
                 using var closeCts = new CancellationTokenSource(CloseTimeout);
-                await TryCloseAsync(ws, sendLock, closeCts.Token);
+                await WebSocketProxyHelpers.TryCloseAsync(ws, sendLock, closeCts.Token);
             }
 
             logger.LogInformation(
@@ -251,72 +227,300 @@ public static class TtyWebSocketEndpoint
         }
     }
 
-    private static async Task SendWsAsync(
-        WebSocket ws,
-        SemaphoreSlim sendLock,
-        ReadOnlyMemory<byte> payload,
-        WebSocketMessageType messageType,
-        CancellationToken ct)
+    private static async Task HandleSystemModeAsync(
+        HttpContext context,
+        Instance instance,
+        IServiceScopeFactory scopeFactory,
+        ActiveSessionTracker activeSessions,
+        QDockOptions options,
+        ILoggerFactory loggerFactory)
     {
-        // WebSocket allows only one outstanding send at a time; both pumps share this lock.
-        await sendLock.WaitAsync(ct);
+        var instanceId = instance.Id;
+        var logger = loggerFactory.CreateLogger("QDock.TtyProxy");
+
+        if (instance.Status != InstanceStatus.Running)
+        {
+            context.Response.StatusCode = StatusCodes.Status409Conflict;
+            await context.Response.WriteAsJsonAsync(new
+            {
+                error = $"Instance '{instanceId}' is not running (status: {instance.Status}); the SSH terminal is only available after the desktop instance reaches Running."
+            });
+            return;
+        }
+
+        if (instance.SshHostPort is not > 0)
+        {
+            context.Response.StatusCode = StatusCodes.Status409Conflict;
+            await context.Response.WriteAsJsonAsync(new
+            {
+                error = $"Instance '{instanceId}' does not have a valid SSH host port assigned."
+            });
+            return;
+        }
+
+        var sshPort = instance.SshHostPort.Value;
+        var username = options.SystemSshUsername;
+        var password = options.SystemSshPassword;
+        var connectTimeout = TimeSpan.FromSeconds(Math.Max(1, options.SystemSshConnectTimeoutSeconds));
+
+        var connectionInfo = new Renci.SshNet.ConnectionInfo(
+            "127.0.0.1",
+            sshPort,
+            username,
+            new PasswordAuthenticationMethod(username, password))
+        {
+            Timeout = connectTimeout
+        };
+
+        var sshClient = new SshClient(connectionInfo);
+        var connectAbandoned = 0;
+        var lateShellDisposed = 0;
+        Task<ShellStream>? connectTask = null;
+
+        void DisposeLateShellOnce(ShellStream shell)
+        {
+            if (Interlocked.Exchange(ref lateShellDisposed, 1) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                shell.Dispose();
+            }
+            catch
+            {
+                // Best-effort cleanup of a shell that completed after cancellation/timeout.
+            }
+        }
+
+        void AbandonConnect()
+        {
+            Interlocked.Exchange(ref connectAbandoned, 1);
+            if (connectTask is { IsCompletedSuccessfully: true })
+            {
+                DisposeLateShellOnce(connectTask.Result);
+            }
+        }
+
+        ShellStream? connectedShell;
         try
         {
-            if (ws.State == WebSocketState.Open)
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+            connectCts.CancelAfter(connectTimeout);
+            using var cancelRegistration = connectCts.Token.Register(static state =>
             {
-                await ws.SendAsync(payload, messageType, endOfMessage: true, ct);
+                try
+                {
+                    ((SshClient)state!).Dispose();
+                }
+                catch
+                {
+                    // Best-effort cancellation of a blocking Connect().
+                }
+            }, sshClient);
+
+            connectTask = Task.Run(() =>
+            {
+                sshClient.Connect();
+                return sshClient.CreateShellStream(SshTerminalType, SshInitialColumns, SshInitialRows, 0, 0, SshBufferSize);
+            });
+            ObserveFault(connectTask);
+
+            // 若连接在超时/取消后后台任务才成功返回 ShellStream，也由续延负责释放，避免泄漏。
+            _ = connectTask.ContinueWith(
+                t =>
+                {
+                    if (Volatile.Read(ref connectAbandoned) != 0 && t.IsCompletedSuccessfully)
+                    {
+                        DisposeLateShellOnce(t.Result);
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            connectedShell = await connectTask.WaitAsync(connectCts.Token);
+        }
+        catch (OperationCanceledException) when (!context.RequestAborted.IsCancellationRequested)
+        {
+            AbandonConnect();
+            sshClient.Dispose();
+            logger.LogWarning(
+                "Timed out after {TimeoutSeconds}s connecting to SSH backend for instance {InstanceId} at 127.0.0.1:{SshPort}",
+                connectTimeout.TotalSeconds, instanceId, sshPort);
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            await context.Response.WriteAsJsonAsync(new
+            {
+                error = $"Timed out connecting to SSH on instance '{instanceId}' at 127.0.0.1:{sshPort}."
+            });
+            return;
+        }
+        catch (OperationCanceledException)
+        {
+            AbandonConnect();
+            sshClient.Dispose();
+            return;
+        }
+        catch (Exception ex)
+        {
+            AbandonConnect();
+            sshClient.Dispose();
+            if (context.RequestAborted.IsCancellationRequested)
+            {
+                return;
             }
+
+            logger.LogWarning(
+                ex,
+                "Failed to connect to SSH backend for instance {InstanceId} at 127.0.0.1:{SshPort}",
+                instanceId, sshPort);
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            await context.Response.WriteAsJsonAsync(new
+            {
+                error = $"Failed to connect to SSH on instance '{instanceId}' at 127.0.0.1:{sshPort}: {ex.Message}"
+            });
+            return;
+        }
+
+        var shellStream = connectedShell;
+        WebSocket ws;
+        try
+        {
+            ws = await context.WebSockets.AcceptWebSocketAsync();
+        }
+        catch
+        {
+            DisposeSshQuietly(sshClient, shellStream);
+            throw;
+        }
+
+        using var wsScope = ws;
+        activeSessions.Enter(instanceId);
+        var resourcesDisposed = 0;
+        void DisposeSshResources()
+        {
+            if (Interlocked.Exchange(ref resourcesDisposed, 1) == 0)
+            {
+                DisposeSshQuietly(sshClient, shellStream);
+            }
+        }
+
+        try
+        {
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+            using var sendLock = new SemaphoreSlim(1, 1);
+            var ct = linkedCts.Token;
+
+            var toucher = new ActivityToucher(scopeFactory, instanceId);
+            toucher.Touch();
+            logger.LogInformation(
+                "TTY WebSocket attached to system-mode instance {InstanceId} via SSH 127.0.0.1:{SshPort}",
+                instanceId, sshPort);
+
+            var wsToSshBytes = new ByteCounter();
+            var sshToWsBytes = new ByteCounter();
+
+            var sshToWs = PumpSshToWsAsync(shellStream, ws, sendLock, sshToWsBytes, toucher, ct);
+            var wsToSsh = PumpWsToSshAsync(ws, shellStream, sendLock, wsToSshBytes, toucher, logger, instanceId, ct);
+
+            var completed = await Task.WhenAny(sshToWs, wsToSsh);
+
+            if (completed == sshToWs && ws.State == WebSocketState.Open)
+            {
+                // SSH shell ended (e.g. the user typed `exit`). Send a graceful close frame before
+                // cancelling the receive pump: cancelling ReceiveAsync aborts the WebSocket (client sees 1006).
+                using var closeCts = new CancellationTokenSource(CloseTimeout);
+                await WebSocketProxyHelpers.TryCloseOutputAsync(ws, sendLock, closeCts.Token);
+            }
+
+            await linkedCts.CancelAsync();
+
+            // ShellStream.Read is a blocking synchronous call that ignores cancellation; dispose the SSH
+            // session right away so the output pump unblocks and the SSH channel is closed promptly.
+            DisposeSshResources();
+
+            var pumps = Task.WhenAll(sshToWs, wsToSsh);
+            try
+            {
+                await pumps.WaitAsync(PumpShutdownTimeout);
+            }
+            catch (TimeoutException)
+            {
+                logger.LogDebug(
+                    "SSH TTY pumps did not stop within {Timeout} (instance {InstanceId})",
+                    PumpShutdownTimeout, instanceId);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException or ObjectDisposedException or SshException)
+            {
+                // Expected on normal disconnect.
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "TTY session error on instance {InstanceId}", instanceId);
+            }
+
+            if (!pumps.IsCompleted)
+            {
+                try
+                {
+                    await pumps.WaitAsync(TimeSpan.FromSeconds(2));
+                }
+                catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or WebSocketException or ObjectDisposedException or IOException or SshException)
+                {
+                    logger.LogDebug(ex, "SSH TTY pumps ended with an expected error during shutdown (instance {InstanceId})", instanceId);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "TTY session cleanup error on instance {InstanceId}", instanceId);
+                }
+            }
+
+            if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            {
+                using var closeCts = new CancellationTokenSource(CloseTimeout);
+                await WebSocketProxyHelpers.TryCloseAsync(ws, sendLock, closeCts.Token);
+            }
+
+            logger.LogInformation(
+                "TTY WebSocket detached from instance {InstanceId} (ws->ssh {WsToSshBytes} bytes, ssh->ws {SshToWsBytes} bytes)",
+                instanceId, wsToSshBytes.Value, sshToWsBytes.Value);
         }
         finally
         {
-            sendLock.Release();
+            activeSessions.Exit(instanceId);
+            DisposeSshResources();
         }
     }
 
-    private static async Task TryCloseOutputAsync(WebSocket ws, SemaphoreSlim sendLock, CancellationToken ct)
+    private static void DisposeSshQuietly(SshClient sshClient, ShellStream shellStream)
     {
         try
         {
-            await sendLock.WaitAsync(ct);
-            try
-            {
-                if (ws.State == WebSocketState.Open)
-                {
-                    await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Session ended", ct);
-                }
-            }
-            finally
-            {
-                sendLock.Release();
-            }
+            shellStream.Dispose();
         }
-        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or ObjectDisposedException)
+        catch
         {
-            // Best-effort close.
+            // Best-effort cleanup.
+        }
+
+        try
+        {
+            sshClient.Dispose();
+        }
+        catch
+        {
+            // Best-effort cleanup.
         }
     }
 
-    private static async Task TryCloseAsync(WebSocket ws, SemaphoreSlim sendLock, CancellationToken ct)
+    private static void ObserveFault(Task task)
     {
-        try
-        {
-            await sendLock.WaitAsync(ct);
-            try
-            {
-                if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
-                {
-                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Session ended", ct);
-                }
-            }
-            finally
-            {
-                sendLock.Release();
-            }
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or ObjectDisposedException)
-        {
-            // Best-effort close.
-        }
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private static async Task PumpContainerToWsAsync(
@@ -324,7 +528,7 @@ public static class TtyWebSocketEndpoint
         WebSocket ws,
         SemaphoreSlim sendLock,
         ByteCounter totalBytes,
-        Action touchActivity,
+        ActivityToucher toucher,
         CancellationToken ct)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
@@ -340,9 +544,9 @@ public static class TtyWebSocketEndpoint
 
                 if (result.Count > 0)
                 {
-                    touchActivity();
+                    toucher.Touch();
                     totalBytes.Add(result.Count);
-                    await SendWsAsync(ws, sendLock, buffer.AsMemory(0, result.Count), WebSocketMessageType.Binary, ct);
+                    await WebSocketProxyHelpers.SendWsAsync(ws, sendLock, buffer.AsMemory(0, result.Count), WebSocketMessageType.Binary, ct);
                 }
             }
         }
@@ -359,7 +563,7 @@ public static class TtyWebSocketEndpoint
         string execId,
         SemaphoreSlim sendLock,
         ByteCounter totalBytes,
-        Action touchActivity,
+        ActivityToucher toucher,
         ILogger logger,
         CancellationToken ct)
     {
@@ -380,14 +584,14 @@ public static class TtyWebSocketEndpoint
                     // Fragments of a binary message arrive in order, so they can be forwarded to the TTY immediately.
                     if (result.Count > 0)
                     {
-                        touchActivity();
+                        toucher.Touch();
                         totalBytes.Add(result.Count);
                         await stream.WriteAsync(buffer, 0, result.Count, ct);
                     }
                 }
                 else if (result.MessageType == WebSocketMessageType.Text)
                 {
-                    touchActivity();
+                    toucher.Touch();
                     controlBuffer.Write(buffer, 0, result.Count);
 
                     if (controlBuffer.Length > MaxControlMessageBytes)
@@ -403,6 +607,100 @@ public static class TtyWebSocketEndpoint
                         var text = Encoding.UTF8.GetString(controlBuffer.GetBuffer(), 0, (int)controlBuffer.Length);
                         controlBuffer.SetLength(0);
                         await HandleControlFrameAsync(text, ws, dockerClient, execId, sendLock, logger, ct);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static async Task PumpSshToWsAsync(
+        ShellStream stream,
+        WebSocket ws,
+        SemaphoreSlim sendLock,
+        ByteCounter totalBytes,
+        ActivityToucher toucher,
+        CancellationToken ct)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
+        try
+        {
+            while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
+            {
+                // ShellStream.Read is synchronous and does not accept a cancellation token; run it off the
+                // request thread. Shutdown unblocks it by disposing the ShellStream/SshClient.
+                var read = await Task.Run(() => stream.Read(buffer, 0, BufferSize));
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                toucher.Touch();
+                totalBytes.Add(read);
+                await WebSocketProxyHelpers.SendWsAsync(ws, sendLock, buffer.AsMemory(0, read), WebSocketMessageType.Binary, ct);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static async Task PumpWsToSshAsync(
+        WebSocket ws,
+        ShellStream stream,
+        SemaphoreSlim sendLock,
+        ByteCounter totalBytes,
+        ActivityToucher toucher,
+        ILogger logger,
+        string instanceId,
+        CancellationToken ct)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
+        using var controlBuffer = new MemoryStream(capacity: 256);
+        try
+        {
+            while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
+            {
+                var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    break;
+                }
+
+                if (result.MessageType == WebSocketMessageType.Binary)
+                {
+                    // Fragments of a binary message arrive in order, so they can be forwarded to the shell immediately.
+                    if (result.Count > 0)
+                    {
+                        toucher.Touch();
+                        totalBytes.Add(result.Count);
+                        await stream.WriteAsync(buffer.AsMemory(0, result.Count), ct);
+                        // ShellStream.WriteAsync only buffers small writes; flush explicitly so keystrokes reach the shell.
+                        stream.Flush();
+                    }
+                }
+                else if (result.MessageType == WebSocketMessageType.Text)
+                {
+                    toucher.Touch();
+                    controlBuffer.Write(buffer, 0, result.Count);
+
+                    if (controlBuffer.Length > MaxControlMessageBytes)
+                    {
+                        logger.LogWarning(
+                            "TTY WS->SSH control frame exceeds {MaxBytes} bytes, closing session (instance {InstanceId})",
+                            MaxControlMessageBytes, instanceId);
+                        break;
+                    }
+
+                    if (result.EndOfMessage)
+                    {
+                        var text = Encoding.UTF8.GetString(controlBuffer.GetBuffer(), 0, (int)controlBuffer.Length);
+                        controlBuffer.SetLength(0);
+                        await HandleSshControlFrameAsync(text, ws, stream, sendLock, logger, instanceId, ct);
                     }
                 }
             }
@@ -462,7 +760,53 @@ public static class TtyWebSocketEndpoint
                  ws.State == WebSocketState.Open)
         {
             var pong = Encoding.UTF8.GetBytes("""{"type":"pong"}""");
-            await SendWsAsync(ws, sendLock, pong, WebSocketMessageType.Text, ct);
+            await WebSocketProxyHelpers.SendWsAsync(ws, sendLock, pong, WebSocketMessageType.Text, ct);
+        }
+    }
+
+    private static async Task HandleSshControlFrameAsync(
+        string json,
+        WebSocket ws,
+        ShellStream stream,
+        SemaphoreSlim sendLock,
+        ILogger logger,
+        string instanceId,
+        CancellationToken ct)
+    {
+        ControlMessage? msg;
+        try
+        {
+            msg = JsonSerializer.Deserialize<ControlMessage>(json, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            return;
+        }
+
+        if (msg?.Type is null)
+        {
+            return;
+        }
+
+        if (msg.Type.Equals("resize", StringComparison.OrdinalIgnoreCase) &&
+            msg.Cols is > 0 and <= 1000 &&
+            msg.Rows is > 0 and <= 500)
+        {
+            try
+            {
+                stream.ChangeWindowSize((uint)msg.Cols.Value, (uint)msg.Rows.Value, 0, 0);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Resizing is best-effort: a closing shell must not kill the session.
+                logger.LogDebug(ex, "SSH resize failed for instance {InstanceId} ({Cols}x{Rows})", instanceId, msg.Cols.Value, msg.Rows.Value);
+            }
+        }
+        else if (msg.Type.Equals("ping", StringComparison.OrdinalIgnoreCase) &&
+                 ws.State == WebSocketState.Open)
+        {
+            var pong = Encoding.UTF8.GetBytes("""{"type":"pong"}""");
+            await WebSocketProxyHelpers.SendWsAsync(ws, sendLock, pong, WebSocketMessageType.Text, ct);
         }
     }
 }

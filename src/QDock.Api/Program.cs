@@ -165,6 +165,7 @@ app.MapInstanceEndpoints();
 app.MapBuildEndpoints();
 app.MapArtifactEndpoints();
 app.MapTtyWebSocket();
+app.MapVncWebSocket();
 app.MapHub<WorkspaceHub>("/hubs/workspace");
 
 app.Run();

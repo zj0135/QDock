@@ -32,6 +32,21 @@ public sealed class QDockOptions
     public int QmpTimeoutSeconds { get; set; } = 5;
 
     /// <summary>
+    /// 系统级虚拟机 SSH 终端桥接使用的 Guest 登录用户名。
+    /// </summary>
+    public string SystemSshUsername { get; set; } = "qdock";
+
+    /// <summary>
+    /// 系统级虚拟机 SSH 终端桥接使用的 Guest 登录密码（不得写入日志）。
+    /// </summary>
+    public string SystemSshPassword { get; set; } = "qdock";
+
+    /// <summary>
+    /// 系统级虚拟机 SSH 连接/Shell 创建超时（秒）。
+    /// </summary>
+    public int SystemSshConnectTimeoutSeconds { get; set; } = 10;
+
+    /// <summary>
     /// When true, automatically detects the host OS system proxy and injects it into build containers
     /// (rewriting localhost/127.0.0.1 to host.docker.internal).
     /// </summary>
