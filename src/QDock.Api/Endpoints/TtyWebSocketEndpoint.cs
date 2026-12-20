@@ -272,6 +272,8 @@ public static class TtyWebSocketEndpoint
             Timeout = connectTimeout
         };
 
+        PreferChaCha20Cipher(connectionInfo);
+
         var sshClient = new SshClient(connectionInfo);
         var connectAbandoned = 0;
         var lateShellDisposed = 0;
@@ -490,6 +492,30 @@ public static class TtyWebSocketEndpoint
         {
             activeSessions.Exit(instanceId);
             DisposeSshResources();
+        }
+    }
+
+    // 部分虚拟化客户机（如 QEMU TCG 下的 LoongArch Loongnix 20.3）AES 加密在握手后会出现
+    // MAC/长度校验失败，仅 chacha20-poly1305 可用；SSH.NET 默认优先 AES，故将其提到首位，
+    // 不支持该算法的服务器仍会按原顺序回退到 AES。
+    private static void PreferChaCha20Cipher(Renci.SshNet.ConnectionInfo connectionInfo)
+    {
+        const string preferred = "chacha20-poly1305@openssh.com";
+        var ciphers = connectionInfo.Encryptions;
+        if (!ciphers.ContainsKey(preferred) || ciphers.Keys.FirstOrDefault() == preferred)
+        {
+            return;
+        }
+
+        var entries = ciphers.ToList();
+        ciphers.Clear();
+        ciphers[preferred] = entries.First(e => e.Key == preferred).Value;
+        foreach (var entry in entries)
+        {
+            if (entry.Key != preferred)
+            {
+                ciphers[entry.Key] = entry.Value;
+            }
         }
     }
 
