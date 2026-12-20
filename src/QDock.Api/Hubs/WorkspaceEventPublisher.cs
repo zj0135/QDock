@@ -37,6 +37,18 @@ public sealed class WorkspaceEventPublisher(IHubContext<WorkspaceHub> hub, ILogg
             new BuildLogReceivedEvent(jobId, line),
             ct);
 
+    public Task BuildJobStatusChangedAsync(
+        string jobId,
+        BuildJobStatus status,
+        int? exitCode,
+        int artifactCount,
+        string? message,
+        CancellationToken ct = default) =>
+        SendAsync(
+            WorkspaceEvents.BuildJobStatusChanged,
+            new BuildJobStatusChangedEvent(jobId, status, exitCode, artifactCount, message),
+            ct);
+
     public Task HostMetricsUpdatedAsync(
         double cpuUsage,
         double memUsedMb,

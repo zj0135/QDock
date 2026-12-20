@@ -88,3 +88,73 @@ public sealed record InstanceResponse(
             resolvedTemplate is null ? null : TemplateResponse.From(resolvedTemplate));
     }
 }
+
+public sealed record ArtifactResponse(
+    string Id,
+    string BuildJobId,
+    string Arch,
+    string FileName,
+    string RelativePath,
+    long SizeBytes,
+    string Sha256,
+    DateTimeOffset CreatedAt,
+    string DownloadUrl)
+{
+    public static ArtifactResponse From(Artifact artifact) => new(
+        artifact.Id,
+        artifact.BuildJobId,
+        artifact.Arch,
+        artifact.FileName,
+        artifact.RelativePath,
+        artifact.SizeBytes,
+        artifact.Sha256,
+        artifact.CreatedAt,
+        $"/api/artifacts/{artifact.Id}/download");
+}
+
+public sealed record BuildJobResponse(
+    string Id,
+    string? InstanceId,
+    string TemplateId,
+    string Arch,
+    string SourcePath,
+    string Command,
+    BuildJobStatus Status,
+    int? ExitCode,
+    string? LogFilePath,
+    DateTimeOffset StartedAt,
+    DateTimeOffset? FinishedAt,
+    int ArtifactCount,
+    TemplateResponse? Template,
+    IReadOnlyList<ArtifactResponse>? Artifacts = null)
+{
+    public static BuildJobResponse From(
+        BuildJob job,
+        int artifactCount,
+        ImageTemplate? template = null,
+        IReadOnlyList<ArtifactResponse>? artifacts = null)
+    {
+        var resolvedTemplate = template ?? job.Template;
+        return new(
+            job.Id,
+            job.InstanceId,
+            job.TemplateId,
+            job.Arch,
+            job.SourcePath,
+            job.Command,
+            job.Status,
+            job.ExitCode,
+            job.LogFilePath,
+            job.StartedAt,
+            job.FinishedAt,
+            artifactCount,
+            resolvedTemplate is null ? null : TemplateResponse.From(resolvedTemplate),
+            artifacts);
+    }
+}
+
+public sealed record BuildLogsResponse(
+    string JobId,
+    BuildJobStatus Status,
+    IReadOnlyList<string> Lines,
+    bool Truncated);

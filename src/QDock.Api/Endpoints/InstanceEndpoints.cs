@@ -49,6 +49,7 @@ public static class InstanceEndpoints
             HostQuotaGuard quotaGuard,
             InstanceStateMachine stateMachine,
             TemplatePullService pullService,
+            WorkspaceArtifactService artifactService,
             ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
@@ -78,7 +79,10 @@ public static class InstanceEndpoints
                 return Results.BadRequest(new { error = $"memoryMb must be between {MinMemoryMb} and {MaxMemoryMb}." });
             }
 
-            var sourceHostPath = NormalizeSourceHostPath(req.SourceHostPath, out var pathError);
+            var sourceHostPath = artifactService.ValidateAndNormalizeSourcePath(
+                req.SourceHostPath,
+                required: false,
+                out var pathError);
             if (pathError is not null)
             {
                 return Results.BadRequest(new { error = pathError });
@@ -513,32 +517,4 @@ public static class InstanceEndpoints
         InstanceStatus.Running or InstanceStatus.Starting => $"Instance '{instance.Id}' is already {instance.Status}.",
         _ => $"Instance '{instance.Id}' cannot be started from status {instance.Status}."
     };
-
-    private static string? NormalizeSourceHostPath(string? rawPath, out string? error)
-    {
-        error = null;
-        if (string.IsNullOrWhiteSpace(rawPath))
-        {
-            return null;
-        }
-
-        string fullPath;
-        try
-        {
-            fullPath = Path.GetFullPath(rawPath.Trim());
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            error = $"Invalid sourceHostPath: {ex.Message}";
-            return null;
-        }
-
-        if (!Directory.Exists(fullPath))
-        {
-            error = $"Source directory does not exist: {fullPath}";
-            return null;
-        }
-
-        return fullPath;
-    }
 }

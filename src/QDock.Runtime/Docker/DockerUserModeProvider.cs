@@ -1,6 +1,8 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Text;
 using Docker.DotNet;
 using Docker.DotNet.Models;
 using Microsoft.Extensions.Logging;
@@ -10,6 +12,21 @@ using QDock.Core.Domain;
 using QDock.Core.Runtime;
 
 namespace QDock.Runtime.Docker;
+
+public sealed record OneShotBuildRequest(
+    string BuildJobId,
+    string InstanceId,
+    string Arch,
+    string ImageRef,
+    int CpuCores,
+    long MemoryMb,
+    string? SourceHostPath,
+    string ArtifactHostPath,
+    string Command,
+    string? ShellPath = null
+);
+
+public sealed record OneShotBuildResult(string ContainerId, int ExitCode);
 
 public sealed class DockerUserModeProvider(
     IDockerClient dockerClient,
@@ -241,37 +258,7 @@ public sealed class DockerUserModeProvider(
 
         Directory.CreateDirectory(artifactHostPath);
 
-        List<Mount> mounts =
-        [
-            new()
-            {
-                Type = "bind",
-                Source = artifactHostPath,
-                Target = "/workspace/dist"
-            },
-            new()
-            {
-                Type = "volume",
-                Source = $"qdock-cache-{normalizedArch}",
-                Target = "/workspace/.cache"
-            }
-        ];
-
-        if (!string.IsNullOrWhiteSpace(spec.SourceHostPath))
-        {
-            var sourcePath = Path.GetFullPath(spec.SourceHostPath);
-            if (!Directory.Exists(sourcePath))
-            {
-                throw new DirectoryNotFoundException($"Source directory does not exist: {sourcePath}");
-            }
-
-            mounts.Add(new Mount
-            {
-                Type = "bind",
-                Source = sourcePath,
-                Target = "/workspace/src"
-            });
-        }
+        var mounts = BuildMounts(artifactHostPath, normalizedArch, spec.SourceHostPath);
 
         var cmd = string.IsNullOrWhiteSpace(spec.EntryCommand)
             ? new List<string> { "sleep", "infinity" }
@@ -331,6 +318,264 @@ public sealed class DockerUserModeProvider(
             created.ID, spec.InstanceId, normalizedArch);
 
         return new RuntimeEndpoint(created.ID, null, null, null);
+    }
+
+    /// <summary>
+    /// 启动一次性交叉打包容器、实时解复用读取 stdout/stderr 行日志并等待容器退出码。
+    /// 不启用 AutoRemove，确保日志与退出码读取完毕后由本方法（或异常/取消时的 finally）可靠强制销毁容器。
+    /// </summary>
+    public async Task<OneShotBuildResult> RunOneShotBuildAsync(
+        OneShotBuildRequest request,
+        Func<string, Task> onLogLine,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(onLogLine);
+
+        await EnsureEnvironmentAsync(request.Arch, ct);
+
+        var normalizedArch = ArchitectureNormalizer.Normalize(request.Arch);
+        var imageForContainer = await EnsureImageAsync(request.ImageRef, request.Arch, ct);
+        var artifactHostPath = Path.GetFullPath(request.ArtifactHostPath);
+        Directory.CreateDirectory(artifactHostPath);
+
+        // 交叉构建工具链（如 cmake/npm/cargo/make）常在源码树中写入构建缓存或临时文件，源码目录按读写挂载至 /workspace/src。
+        var mounts = BuildMounts(artifactHostPath, normalizedArch, request.SourceHostPath);
+        var proxyEnv = BuildContainerProxyEnv();
+        List<string> env = [.. proxyEnv, .. CacheEnvironmentVariables];
+        var shellPath = string.IsNullOrWhiteSpace(request.ShellPath) ? "/bin/sh" : request.ShellPath.Trim();
+
+        var createParams = new CreateContainerParameters
+        {
+            Name = $"qdock-{request.InstanceId}",
+            Image = imageForContainer,
+            Platform = $"linux/{normalizedArch}",
+            WorkingDir = string.IsNullOrWhiteSpace(request.SourceHostPath) ? "/workspace" : "/workspace/src",
+            Cmd = [shellPath, "-c", request.Command],
+            Env = env,
+            // 一次性非交互构建关闭 TTY，使用 Docker 标准 8 字节多路复用帧并经由 MultiplexedStream 解复用，
+            // 避免 PTY 把 \n 改写为 \r\n 或输出 ANSI 控制序列，同时保证 stdout/stderr 不含帧头乱码。
+            Tty = false,
+            OpenStdin = false,
+            Labels = new Dictionary<string, string>
+            {
+                ["managed-by"] = "qdock",
+                ["instance-id"] = request.InstanceId,
+                ["build-job-id"] = request.BuildJobId,
+                ["mode"] = "user-build",
+                ["arch"] = normalizedArch
+            },
+            HostConfig = new HostConfig
+            {
+                Mounts = mounts,
+                ExtraHosts = proxyEnv.Count > 0 ? ["host.docker.internal:host-gateway"] : null,
+                Init = true,
+                NanoCPUs = request.CpuCores * 1_000_000_000L,
+                Memory = request.MemoryMb * 1024L * 1024L
+            }
+        };
+
+        var created = await dockerClient.Containers.CreateContainerAsync(createParams, ct);
+        var containerId = created.ID;
+        try
+        {
+            var started = await dockerClient.Containers.StartContainerAsync(
+                containerId,
+                new ContainerStartParameters(),
+                ct);
+            if (!started)
+            {
+                throw new InvalidOperationException(
+                    $"Docker failed to start build container {containerId} for job {request.BuildJobId}.");
+            }
+
+            logger.LogInformation(
+                "Started one-shot build container {ContainerId} for job {BuildJobId} (instance {InstanceId}, {Arch})",
+                containerId, request.BuildJobId, request.InstanceId, normalizedArch);
+
+            var waitTask = dockerClient.Containers.WaitContainerAsync(containerId, ct);
+            var logTask = StreamContainerLogLinesAsync(containerId, onLogLine, ct);
+
+            try
+            {
+                await logTask;
+                var waitResponse = await waitTask;
+
+                if (!string.IsNullOrWhiteSpace(waitResponse.Error?.Message))
+                {
+                    throw new InvalidOperationException(
+                        $"Docker container wait error for job {request.BuildJobId}: {waitResponse.Error.Message}");
+                }
+
+                return new OneShotBuildResult(containerId, checked((int)waitResponse.StatusCode));
+            }
+            catch
+            {
+                // 确保另一个并行任务的异常也被观察，避免 GC 阶段触发 UnobservedTaskException。
+                _ = waitTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                _ = logTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                throw;
+            }
+        }
+        finally
+        {
+            await RemoveContainerQuietlyAsync(containerId, $"build job {request.BuildJobId}");
+        }
+    }
+
+    private List<Mount> BuildMounts(string artifactHostPath, string normalizedArch, string? sourceHostPath)
+    {
+        List<Mount> mounts =
+        [
+            new()
+            {
+                Type = "bind",
+                Source = artifactHostPath,
+                Target = "/workspace/dist"
+            },
+            new()
+            {
+                Type = "volume",
+                Source = $"qdock-cache-{normalizedArch}",
+                Target = "/workspace/.cache"
+            }
+        ];
+
+        if (!string.IsNullOrWhiteSpace(sourceHostPath))
+        {
+            var fullSourcePath = Path.GetFullPath(sourceHostPath);
+            if (!Directory.Exists(fullSourcePath))
+            {
+                throw new DirectoryNotFoundException($"Source directory does not exist: {fullSourcePath}");
+            }
+
+            mounts.Add(new Mount
+            {
+                Type = "bind",
+                Source = fullSourcePath,
+                Target = "/workspace/src"
+            });
+        }
+
+        return mounts;
+    }
+
+    private async Task StreamContainerLogLinesAsync(
+        string containerId,
+        Func<string, Task> onLogLine,
+        CancellationToken ct)
+    {
+        using var multiplexedStream = await dockerClient.Containers.GetContainerLogsAsync(
+            containerId,
+            new ContainerLogsParameters
+            {
+                ShowStdout = true,
+                ShowStderr = true,
+                Follow = true,
+                Timestamps = false
+            },
+            ct);
+
+        // 分别维护 stdout/stderr 的行解码与行缓冲，防止多路复用交替到达的半行字节互相拼接。
+        var stdoutDecoder = new Utf8LineAccumulator();
+        var stderrDecoder = new Utf8LineAccumulator();
+
+        var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        try
+        {
+            while (true)
+            {
+                var read = await multiplexedStream.ReadOutputAsync(buffer, 0, buffer.Length, ct);
+                if (read.EOF)
+                {
+                    break;
+                }
+
+                if (read.Count <= 0)
+                {
+                    continue;
+                }
+
+                var accumulator = read.Target == MultiplexedStream.TargetStream.StandardError
+                    ? stderrDecoder
+                    : stdoutDecoder;
+                await accumulator.AppendAsync(buffer.AsSpan(0, read.Count), onLogLine);
+            }
+
+            await stdoutDecoder.FlushAsync(onLogLine);
+            await stderrDecoder.FlushAsync(onLogLine);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private sealed class Utf8LineAccumulator
+    {
+        private readonly Decoder _decoder = Encoding.UTF8.GetDecoder();
+        private readonly StringBuilder _line = new();
+        private char[] _charBuffer = new char[4096];
+
+        public Task AppendAsync(ReadOnlySpan<byte> bytes, Func<string, Task> onLine)
+        {
+            var maxChars = Encoding.UTF8.GetMaxCharCount(bytes.Length);
+            if (_charBuffer.Length < maxChars)
+            {
+                _charBuffer = new char[maxChars];
+            }
+
+            var charCount = _decoder.GetChars(bytes, _charBuffer, flush: false);
+            return EmitCompleteLinesAsync(_charBuffer.AsMemory(0, charCount), onLine);
+        }
+
+        public async Task FlushAsync(Func<string, Task> onLine)
+        {
+            var charCount = _decoder.GetChars(ReadOnlySpan<byte>.Empty, _charBuffer, flush: true);
+            if (charCount > 0)
+            {
+                await EmitCompleteLinesAsync(_charBuffer.AsMemory(0, charCount), onLine);
+            }
+
+            if (_line.Length > 0)
+            {
+                var trailing = TrimTrailingCarriageReturn(_line);
+                _line.Clear();
+                await onLine(trailing);
+            }
+        }
+
+        private async Task EmitCompleteLinesAsync(ReadOnlyMemory<char> chars, Func<string, Task> onLine)
+        {
+            var start = 0;
+            while (start < chars.Length)
+            {
+                var newlineOffset = chars.Span[start..].IndexOf('\n');
+                if (newlineOffset < 0)
+                {
+                    _line.Append(chars.Span[start..]);
+                    return;
+                }
+
+                _line.Append(chars.Span.Slice(start, newlineOffset));
+                var lineText = TrimTrailingCarriageReturn(_line);
+                _line.Clear();
+                await onLine(lineText);
+
+                start += newlineOffset + 1;
+            }
+        }
+
+        private static string TrimTrailingCarriageReturn(StringBuilder sb)
+        {
+            var length = sb.Length;
+            if (length > 0 && sb[length - 1] == '\r')
+            {
+                length--;
+            }
+
+            return sb.ToString(0, length);
+        }
     }
 
     public async Task<bool> StartExistingAsync(RuntimeEndpoint endpoint, CancellationToken ct = default)

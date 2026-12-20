@@ -76,9 +76,11 @@ builder.Services.AddSignalR().AddJsonProtocol(options =>
 
 builder.Services.AddSingleton<InstanceStateMachine>();
 builder.Services.AddSingleton<HostQuotaGuard>();
+builder.Services.AddSingleton<WorkspaceArtifactService>();
 builder.Services.AddSingleton<WorkspaceEventPublisher>();
 builder.Services.AddSingleton<IInstanceStateNotifier>(sp => sp.GetRequiredService<WorkspaceEventPublisher>());
 builder.Services.AddSingleton<TemplatePullService>();
+builder.Services.AddSingleton<BuildJobService>();
 
 var app = builder.Build();
 
@@ -158,6 +160,8 @@ app.MapGet("/api/health", async (IDockerClient dockerClient, IOptions<QDockOptio
 
 app.MapTemplateEndpoints();
 app.MapInstanceEndpoints();
+app.MapBuildEndpoints();
+app.MapArtifactEndpoints();
 app.MapTtyWebSocket();
 app.MapHub<WorkspaceHub>("/hubs/workspace");
 
