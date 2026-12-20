@@ -84,7 +84,9 @@ public sealed record InstanceResponse(
             instance.LastActiveAt,
             instance.LastError,
             instance.CreatedAt,
-            Path.Combine(options.ArtifactsDir, instance.Id),
+            string.IsNullOrWhiteSpace(instance.ArtifactHostPath)
+                ? Path.Combine(options.ArtifactsDir, instance.Id)
+                : instance.ArtifactHostPath,
             resolvedTemplate is null ? null : TemplateResponse.From(resolvedTemplate));
     }
 }

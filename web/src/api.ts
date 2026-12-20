@@ -157,3 +157,13 @@ export function buildTtyWsUrl(instanceId: string): string {
   }
   return url.toString()
 }
+
+export function buildVncWsUrl(instanceId: string): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const url = new URL(`${protocol}//${window.location.host}/ws/vnc/${encodeURIComponent(instanceId)}`)
+  const token = getSessionToken()
+  if (token) {
+    url.searchParams.set('token', token)
+  }
+  return url.toString()
+}

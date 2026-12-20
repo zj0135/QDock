@@ -17,7 +17,8 @@ public sealed record CreateInstanceRequest(
     int? CpuCores = null,
     long? MemoryMb = null,
     string? SourceHostPath = null,
-    string? EntryCommand = null
+    string? EntryCommand = null,
+    string? ArtifactJobId = null
 );
 
 public static class InstanceEndpoints
@@ -93,6 +94,59 @@ public static class InstanceEndpoints
             var instanceId = $"inst_{Guid.NewGuid():N}"[..13];
             var now = DateTimeOffset.UtcNow;
 
+            string artifactPath;
+            if (!string.IsNullOrWhiteSpace(req.ArtifactJobId))
+            {
+                if (template.Mode != RuntimeMode.SystemModeDesktop)
+                {
+                    return Results.BadRequest(new
+                    {
+                        error = "artifactJobId is only supported for system-mode desktop templates."
+                    });
+                }
+
+                var artifactJobId = req.ArtifactJobId.Trim();
+                if (artifactJobId.Contains(':'))
+                {
+                    return Results.BadRequest(new { error = $"Invalid artifactJobId '{artifactJobId}'." });
+                }
+
+                string resolvedArtifactDir;
+                try
+                {
+                    resolvedArtifactDir = artifactService.GetJobArtifactDir(artifactJobId);
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or NotSupportedException or PathTooLongException)
+                {
+                    return Results.BadRequest(new { error = $"Invalid artifactJobId: {ex.Message}" });
+                }
+
+                var jobExists = await db.BuildJobs
+                    .AsNoTracking()
+                    .AnyAsync(j => j.Id == artifactJobId, ct);
+                if (!jobExists)
+                {
+                    return Results.NotFound(new { error = $"Build job '{artifactJobId}' not found." });
+                }
+
+                if (!Directory.Exists(resolvedArtifactDir))
+                {
+                    return Results.NotFound(new { error = $"Artifact directory for build job '{artifactJobId}' does not exist." });
+                }
+
+                var dirInfo = new DirectoryInfo(resolvedArtifactDir);
+                if (dirInfo.Attributes.HasFlag(FileAttributes.ReparsePoint) || dirInfo.LinkTarget is not null)
+                {
+                    return Results.BadRequest(new { error = $"Artifact directory for build job '{artifactJobId}' cannot be a symbolic link." });
+                }
+
+                artifactPath = resolvedArtifactDir;
+            }
+            else
+            {
+                artifactPath = Path.Combine(options.Value.ArtifactsDir, instanceId);
+            }
+
             var instance = new Instance
             {
                 Id = instanceId,
@@ -101,6 +155,7 @@ public static class InstanceEndpoints
                 Mode = template.Mode,
                 Arch = template.Arch,
                 Status = InstanceStatus.Pending,
+                ArtifactHostPath = artifactPath,
                 CpuCores = cpu,
                 MemoryMb = memoryMb,
                 LastActiveAt = now,
@@ -130,7 +185,6 @@ public static class InstanceEndpoints
                     await pullService.WaitForImageAsync(template.Id, template.ImageRef, template.Arch, ct);
                 }
 
-                var artifactPath = Path.Combine(options.Value.ArtifactsDir, instance.Id);
                 var overlayHostPath = template.Mode == RuntimeMode.SystemModeDesktop
                     ? Path.Combine(options.Value.OverlaysDir, $"{instance.Id}.qcow2")
                     : null;

@@ -4,8 +4,8 @@
 
 QDock 面向“在单一架构开发机（如 x86_64 Windows / Linux）上开发多目标架构（ARM64、RISC-V、MIPS、LoongArch）软件”的场景：左侧选择目标架构与系统镜像，后端通过 Docker 拉起目标架构容器，右侧在浏览器里用 Xterm.js 直连容器终端，源码目录与产物目录分别挂载到容器的 `/workspace/src` 与 `/workspace/dist`，打包产物直接落盘宿主机。后续阶段规划了基于 QEMU 的系统级完整桌面测试（noVNC + 快照/回滚）。
 
-> **当前进度：第一、二阶段已完成；第三阶段 T3.1（`docker/qemu-runner` 镜像）、T3.2（`DockerQemuSystemProvider` / `Qcow2DiskService` / `QmpClient`）、T3.3（`/ws/vnc` 字节流代理与系统级 SSH 终端桥接）与 T3.4（`ReadinessProbeService` 异步就绪探测与串口日志推送）已完成。**
-> 第三阶段剩余任务（T3.5 前端 noVNC 桌面与产物联动）以及第四阶段（快照回滚、宿主机监控、单服务部署）均**尚未实现**，详见[当前进度与未完成项](#当前进度与未完成项)。
+> **当前进度：第一、二、三阶段（T1.1–T3.5）已完成。**
+> 第四阶段（快照回滚、宿主机监控、多架构模板扩展与单服务部署）均**尚未实现**，详见[当前进度与未完成项](#当前进度与未完成项)。
 
 ---
 
@@ -35,7 +35,8 @@ QDock 面向“在单一架构开发机（如 x86_64 Windows / Linux）上开发
 - **实时事件与后台守护（T2.1 / T2.3）**：SignalR Hub `/hubs/workspace` 推送 `InstanceStatusChanged`、`BuildLogReceived`、`SerialLogReceived` 与镜像拉取进度；`InstanceStateMachine` 统一状态机与乐观锁；`HostQuotaGuard` 资源配额；`StartupReconciliationService`（启动对账清理残留一次性/孤儿容器）、`IdleReaperService`（空闲回收）、`DockerEventListenerService`（die / oom / destroy 事件秒级同步）、`ReadinessProbeService`（`Starting` 实例异步就绪探测与串口日志泵）。
 - **一键交叉打包与产物台账（T2.2 / T2.4）**：`POST /api/builds` 后台执行打包并实时流式输出日志，退出码为 0 后自动扫描产物并计算大小与 SHA-256，写入 `Artifacts` 台账，支持 `GET /api/builds`、`GET /api/builds/{id}/logs`、`POST /api/builds/{id}/cancel`、`GET /api/artifacts` 与 `GET /api/artifacts/{id}/download`；前端已接入 SignalR、一键打包表单、产物台账与构建日志标签页。
 - **系统级 QEMU 桌面轨道（T3.1 / T3.2）**：内置 `docker/qemu-runner` 镜像定义（`linux/amd64`，含 `qemu-system-arm/mips/misc`、`qemu-utils` 与 UEFI 固件），`entrypoint.sh` 支持直接透传 `qemu-img` 等命令；`Qcow2DiskService` 通过一次性容器在容器内基于只读 `/base` 基础盘派生 QCOW2 差分盘（宿主机零 `qemu-img` 依赖）；`DockerQemuSystemProvider` 以非特权方式拉起 `qdock/qemu-runner:latest`，动态映射 `127.0.0.1:0` 到容器 `5900/22/4444`（VNC / SSH 转发 / QMP）并 `Inspect` 反查实际端口，`QmpClient` 通过 `127.0.0.1:{QmpHostPort}` 完成 QMP 握手与 `system_powerdown`（超时降级 Docker stop / kill），销毁实例时清理对应差分盘。创建系统级实例前需自行准备 `DATA_ROOT/base-images/{arch}/...qcow2` 基础盘（`/api/templates/{id}/status` 可查看期望路径）。
-- **异步就绪探测与串口引导日志（T3.4）**：系统级实例创建/重启后先停留 `Starting` 并落库容器 ID、端口与差分盘路径，`ReadinessProbeService` 每 2 秒轮询：确认容器存活，读取 `127.0.0.1:{SshHostPort}` 的 SSH 协议 Banner（必须以 `SSH-` 开头，避免 QEMU SLIRP 仅 TCP 握手造成误判），就绪后经状态机切为 `Running` 并推送 `InstanceStatusChanged`；超过 `SystemStartupTimeoutSeconds`（默认 300 秒）标记 `Error` 并强制停止容器。启动期间为每个系统级实例维护唯一 Docker Logs 串口日志泵（`-serial stdio`），按行经 SignalR `SerialLogReceived` 推送；`DELETE /api/instances/{id}` 支持直接销毁 `Starting` 实例以取消启动。
+- **异步就绪探测与串口引导日志（T3.4）**：系统级实例创建/重启后先停留 `Starting` 并落库容器 ID、端口、差分盘路径与实际挂载产物目录，`ReadinessProbeService` 每 2 秒轮询：确认容器存活，读取 `127.0.0.1:{SshHostPort}` 的 SSH 协议 Banner（必须以 `SSH-` 开头，避免 QEMU SLIRP 仅 TCP 握手造成误判），就绪后经状态机切为 `Running` 并推送 `InstanceStatusChanged`；超过 `SystemStartupTimeoutSeconds`（默认 300 秒）标记 `Error` 并强制停止容器。启动期间为每个系统级实例维护唯一 Docker Logs 串口日志泵（`-serial stdio`），按行经 SignalR `SerialLogReceived` 推送；`DELETE /api/instances/{id}` 支持直接销毁 `Starting` 实例以取消启动。
+- **前端 noVNC 桌面视图与产物联动（T3.5）**：左侧实例创建表单支持「用户级容器 / 系统级桌面」模式切换，系统级模式展示当前架构可用的 QCOW2 模板（无模板时给出空态提示），通过 `GET /api/templates/{id}/status` 校验基础盘是否存在（缺失时显示期望路径并禁用创建，不调用 `/pull`），支持在产物台账点击「在桌面中测试」自动预填对应架构系统级模板并绑定构建任务产物目录（`artifactJobId` → 只读挂载 `/artifacts` → Guest `/mnt/artifacts`）。右侧工作区新增「桌面」标签页（仅系统级实例显示），基于 `@novnc/novnc` 1.7.0 在 `Starting` 阶段提前连接 `/ws/vnc/{id}`（只读预览 UEFI/内核开机画面，端口未就绪时自动退避重试），同步展示可折叠的实时串口引导日志（自动过滤 ANSI 控制序列）；收到 `Running` 后自动解锁键盘鼠标交互、启用 `Ctrl+Alt+Del`、支持自适应缩放与全屏切换，并解锁「交互终端」标签的 SSH 连接。
 - **实例生命周期**：创建（系统级停留 `Starting` 待 SSH 就绪，用户级直接进入 `Running`）、停止（优雅 / 强制，校验当前状态）、重新启动已停止容器（系统级重启后同样停留 `Starting` 并刷新动态端口）、销毁（支持取消 `Starting` 实例）；实例列表与终端工作台实时展示状态，并显示宿主机产物目录与失败原因。
 - **本地安全校验**：`/api`、`/ws` 统一做 Origin 白名单校验（同源仅在 Host 为回环地址时可信，防 DNS Rebinding），`AllowedHosts` 仅允许回环主机；Session Token 始终启用（未配置时启动生成随机运行期 Token），前端与 Vite 开发代理自动携带。
 - **结构化日志**：Serilog 控制台 + 文件双写，按天滚动写入 `DATA_ROOT/logs/qdock-YYYYMMDD.log`，保留最近 14 天。
@@ -64,7 +65,7 @@ QDock 面向“在单一架构开发机（如 x86_64 Windows / Linux）上开发
 | T2.3 后台守护服务集群 | ✅ 已完成 | `StartupReconciliationService`、`IdleReaperService`、`DockerEventListenerService` |
 | T2.4 前端 SignalR 实时闭环、打包表单、产物台账与构建日志 | ✅ 已完成 | 实例状态徽章实时刷新、一键打包表单、产物台账筛选/下载、构建日志标签页 |
 
-### 第三阶段：系统级 QEMU 桌面测试与产物联动（🚧 部分实现）
+### 第三阶段：系统级 QEMU 桌面测试与产物联动（✅ 已完成）
 
 | 任务 | 状态 | 说明 |
 | --- | --- | --- |
@@ -72,7 +73,7 @@ QDock 面向“在单一架构开发机（如 x86_64 Windows / Linux）上开发
 | T3.2 `DockerQemuSystemProvider` 与 QCOW2 差分盘管理 | ✅ 已完成 | `Qcow2DiskService`（一次性 `purpose=disk-provisioning` 容器内派生差分盘）、`QmpClient`（`qmp_capabilities` 握手、`system_powerdown`、`query-status`）、`DockerQemuSystemProvider`（非特权 `linux/amd64` 容器、`127.0.0.1:0` 动态三端口、`Inspect` 反查端口、优雅关机降级、销毁清理差分盘）；创建系统级实例前需准备 `base-images/{arch}/...qcow2` 基础盘 |
 | T3.3 `/ws/vnc/{instanceId}` 纯 C# VNC 代理与 SSH 桥接 | ✅ 已完成 | `/ws/vnc/{instanceId}` 允许 `Starting`/`Running` 系统级实例连接，双向透传 RFB 二进制帧（内置 websockify）；`/ws/tty/{instanceId}` 对系统级 `Running` 实例通过 `SSH.NET` 连接 `127.0.0.1:{SshHostPort}` 桥接 `ShellStream`（支持 `resize`/`ping`），用户级 Docker exec 路径保持不变 |
 | T3.4 `ReadinessProbeService` 与串口引导日志推送 | ✅ 已完成 | 系统级实例创建/重启后停留 `Starting` 并落库容器 ID/端口/OverlayPath；`ReadinessProbeService` 每 2 秒校验容器存活并读取 `127.0.0.1:{SshHostPort}` 的 SSH Banner（`SSH-` 前缀），就绪后切 `Running`，超时（`SystemStartupTimeoutSeconds`，默认 300 秒）标记 `Error` 并强制停止容器；`Starting` 期间经 Docker Logs 流式采集串口输出并以 SignalR `SerialLogReceived` 按行推送；支持 `DELETE` 取消 `Starting` 实例 |
-| T3.5 前端 `noVNC` 桌面视图与产物联动 | ❌ 未实现 | 前端桌面画布、开机画面预览、“在桌面中测试”均未实现 |
+| T3.5 前端 `noVNC` 桌面视图与产物联动 | ✅ 已完成 | 后端新增 `CreateInstanceRequest.ArtifactJobId` 与 `Instance.ArtifactHostPath`（防穿越校验、仅系统级允许且校验任务与目录存在、只读挂载 `/artifacts`）；前端集成 `@novnc/novnc` 1.7.0（`DesktopPane.vue` 支持 `Starting` 预览/自动退避重试、串口引导日志面板、自适应缩放、全屏、`Ctrl+Alt+Del`），左侧新增系统级模式切换/基础盘状态校验与产物台账「在桌面中测试」联动 |
 
 ### 第四阶段：快照回滚、多架构扩展与生产加固（❌ 未实现）
 
@@ -126,7 +127,7 @@ flowchart LR
 ```
 
 - **用户级轨道（已实现）**：借助宿主机 Linux 内核（Windows 下为 WSL 2 内核）的 `binfmt_misc` + `qemu-user` 透明翻译异构 ELF，直接拉起目标架构容器，秒级启动。
-- **系统级轨道（T3.1–T3.4 已实现运行、磁盘/端口/QMP、VNC 代理、SSH 终端桥接、异步就绪探测与串口日志推送）**：由 `linux/amd64` 的 `qdock/qemu-runner` 容器内 `qemu-system-*` 加载 QCOW2 差分盘与 UEFI 固件，通过 `127.0.0.1` 回环端口暴露 VNC / SSH / QMP，后端已实现差分盘派生、容器生命周期、QMP 关机、`/ws/vnc` RFB 字节流代理、`/ws/tty` SSH 终端桥接、`Starting` 就绪探测与串口引导日志 SignalR 推送；前端 noVNC 桌面与产物联动待 T3.5。
+- **系统级轨道（T3.1–T3.5 已完成）**：由 `linux/amd64` 的 `qdock/qemu-runner` 容器内 `qemu-system-*` 加载 QCOW2 差分盘与 UEFI 固件，通过 `127.0.0.1` 回环端口暴露 VNC / SSH / QMP；后端实现差分盘派生、容器生命周期、QMP 关机、`/ws/vnc` RFB 字节流代理、`/ws/tty` SSH 终端桥接、`Starting` 就绪探测、串口引导日志 SignalR 推送与 `artifactJobId` 只读产物绑定；前端集成 `noVNC` 桌面画布、启动引导日志与产物台账「在桌面中测试」联动。
 
 ## 技术栈
 
@@ -140,7 +141,8 @@ flowchart LR
 **前端**
 - Vue 3 + TypeScript + Vite 6 + Tailwind CSS 4
 - `@xterm/xterm` 5.5 + `@xterm/addon-fit` + `@xterm/addon-web-links`
-- 原生 `WebSocket` + `@microsoft/signalr`（`@novnc/novnc` 为后续阶段预留）
+- `@novnc/novnc` 1.7（RFB 远程桌面画布，`web/src/novnc.d.ts` 提供本地最小类型声明）
+- 原生 `WebSocket` + `@microsoft/signalr`
 
 ## 仓库结构
 
@@ -157,11 +159,11 @@ QDock/
 │   ├── QDock.Core/                    # 领域实体、枚举、QDockOptions、EF Core DbContext、种子数据、IRuntimeProvider
 │   ├── QDock.Runtime/                 # DockerServiceCollectionExtensions、DockerUserModeProvider、DockerQemuSystemProvider、Qcow2DiskService、QmpClient
 │   └── QDock.Worker/                  # 后台守护服务（StartupReconciliationService / ReadinessProbeService / IdleReaperService / DockerEventListenerService）
-└── web/                               # 前端工作台（Vue 3 + Vite + Xterm.js + SignalR）
+└── web/                               # 前端工作台（Vue 3 + Vite + Xterm.js + noVNC + SignalR）
     ├── src/App.vue                    # 左右分栏工作台
-    ├── src/components/                # TerminalPane、桌面/打包/产物台账等组件
-    ├── src/api.ts / types.ts
-    └── vite.config.ts                 # 开发代理 /api、/ws、/hubs → 后端
+    ├── src/components/                # TerminalPane、DesktopPane、BuildPanel、BuildLogPane、ArtifactPanel、ToastContainer
+    ├── src/api.ts / types.ts / novnc.d.ts
+    └── vite.config.ts                 # 开发代理 /api、/ws、/hubs → 后端（target: es2022 适配 noVNC 1.7）
 docker/
 └── qemu-runner/                       # 系统级 QEMU 运行镜像（Dockerfile / entrypoint.sh）
 ```
@@ -202,7 +204,9 @@ npm install
 npm run dev
 ```
 
-浏览器打开 <http://127.0.0.1:5173>：左侧选择架构与模板、设置 CPU/内存（可选填写宿主机源码路径），点击“启动交叉打包终端”，右侧即可获得容器交互终端。在终端中写入 `/workspace/dist` 的文件会出现在宿主机 `DATA_ROOT/artifacts/{instanceId}/` 下。
+浏览器打开 <http://127.0.0.1:5173>：
+- **用户级交叉打包**：左侧「实例 → 用户级容器」选择架构与模板、设置 CPU/内存（可选填写宿主机源码路径），点击“启动交叉打包终端”，右侧即可获得容器交互终端。在终端中写入 `/workspace/dist` 的文件会出现在宿主机 `DATA_ROOT/artifacts/{instanceId}/` 下。
+- **系统级桌面测试与产物联动**：提前将 QCOW2 基础盘放入 `DATA_ROOT/base-images/{arch}/...qcow2`；可在左侧「实例 → 系统级桌面」直接启动，或在「产物台账」点击某构建产物的「在桌面中测试」自动预填对应架构的系统级模板并绑定该任务的产物目录（只读挂载到容器 `/artifacts` → Guest `/mnt/artifacts`）。确认配置后点击“启动桌面实例”，右侧自动切到「桌面」标签，`Starting` 阶段即可通过 `noVNC` 观看实时开机画面与串口引导日志，`Running` 后自动解锁键盘鼠标交互、`Ctrl+Alt+Del` 与 SSH 终端。
 
 前端构建：
 
@@ -288,7 +292,7 @@ Serilog 配置位于 `appsettings.json` 的 `Serilog` 节（默认 `Information`
 | `GET` | `/api/templates/{id}/status` | 模板就绪状态：用户级按目标架构校验镜像（架构隔离标签或匹配 `Architecture`）；系统级按 POSIX 相对路径检查 `base-images/{ImageRef}` |
 | `POST` | `/api/templates/{id}/pull` | 拉取用户级模板对应的 Docker 镜像并打架构隔离标签（同步执行，仅用户级模板） |
 | `GET` | `/api/instances` | 实例列表（排除已销毁，返回 DTO，含 `template` 与 `artifactHostPath`） |
-| `POST` | `/api/instances` | 创建并启动实例；请求体：`templateId`（必填）、`name`、`cpuCores`（1–64）、`memoryMb`（256–1048576）、`sourceHostPath`（前置校验目录存在）、`entryCommand`；系统级模板需 `base-images/{ImageRef}` 基础盘存在，启动时自动派生差分盘，容器确认运行后保持 `Starting` 并落库容器 ID/端口/差分盘路径，返回 201 `status=Starting`，由 `ReadinessProbeService` 探测 SSH 就绪后切为 `Running`；用户级实例仍直接进入 `Running`；启动失败自动回滚容器 |
+| `POST` | `/api/instances` | 创建并启动实例；请求体：`templateId`（必填）、`name`、`cpuCores`（1–64）、`memoryMb`（256–1048576）、`sourceHostPath`（前置校验目录存在）、`entryCommand`、`artifactJobId`（可选，仅系统级模板允许：经 `WorkspaceArtifactService.GetJobArtifactDir` 防穿越校验并确认 `BuildJobs` 记录及产物目录存在，只读挂载至 `/artifacts`，非法返回 `400`、不存在返回 `404`；未传时回退 `DATA_ROOT/artifacts/{instanceId}`）；系统级模板需 `base-images/{ImageRef}` 基础盘存在，启动时自动派生差分盘，容器确认运行后保持 `Starting` 并落库容器 ID/端口/差分盘路径/`ArtifactHostPath`，返回 201 `status=Starting`，由 `ReadinessProbeService` 探测 SSH 就绪后切为 `Running`；用户级实例仍直接进入 `Running`；启动失败自动回滚容器 |
 | `POST` | `/api/instances/{id}/start` | 重新启动已停止的实例容器（校验状态，`Destroyed` / 运行中返回 409）；系统级实例重启后刷新动态端口并保持 `Starting` 等待就绪探测，用户级仍直接进入 `Running` |
 | `POST` | `/api/instances/{id}/stop?force=` | 停止实例（校验状态，`Destroyed` / `Stopped` / `Starting` 返回 409）；`force=true` 直接 kill，否则优雅停止（系统级先 QMP `system_powerdown` 等待 30 秒，再降级 Docker stop / kill；用户级等待 10 秒） |
 | `DELETE` | `/api/instances/{id}` | 销毁实例并强制移除容器（系统级同时 best-effort 清理差分盘；不清理 `artifacts/` 下的文件）；支持直接销毁 `Starting` 实例以取消启动并立即停止其串口日志泵 |
@@ -337,13 +341,14 @@ Serilog 配置位于 `appsettings.json` 的 `Serilog` 节（默认 `Information`
 ## 已知问题与实现说明
 
 - **Docker 客户端库使用 `Docker.DotNet.Enhanced` 4.6.0**：上游 `Docker.DotNet` 最新正式版停留在 2023 年的 `3.125.15`，其 exec hijack 请求不发送 `Connection: Upgrade` / `Upgrade: tcp` 且不接受 `101 Switching Protocols`。在 Windows Docker Desktop 的 npipe 代理下会导致终端可显示提示符但键入内容无法到达容器 stdin（上游 issue #618、#664）。`Docker.DotNet.Enhanced` 由 Testcontainers 团队维护，已修复该握手并持续跟进 Docker Engine API（4.6.0 对应 API v29.8.0，兼容 `net10.0`）。
-- **数据库初始化使用 `EnsureCreated`，并启用 WAL**：启动时执行 `PRAGMA journal_mode=WAL`，每个连接通过拦截器应用 `PRAGMA synchronous=NORMAL`；尚未引入 EF Core Migrations，模型变更后需要删除 `DATA_ROOT/db/qdock.db` 重建。
+- **数据库初始化使用 `EnsureCreated`，并启用 WAL**：启动时执行 `PRAGMA journal_mode=WAL`，每个连接通过拦截器应用 `PRAGMA synchronous=NORMAL`；尚未引入 EF Core Migrations。T3.5 在 `Instances` 表新增了可空 `ArtifactHostPath` 列，升级后需要删除旧的 `DATA_ROOT/db/qdock.db` 重建（旧库直接打开会因缺少列报错）。
 - **多架构镜像隔离标签**：拉取后镜像会打上 `qdock-local/{arch}/{image}` 本地标签并以该标签创建容器；Docker Desktop 的 containerd 镜像存储下 `inspect.Architecture` 对多架构索引返回默认平台，因此模板就绪以架构隔离标签是否存在为准（手动拉取的单架构镜像仍校验 `Architecture` 与 `Os`）。
 - **Windows 下不自动注册 binfmt**：`EnsureEnvironmentAsync` 仅在 Linux 上检测并注册 `binfmt_misc`，Windows 依赖 Docker Desktop（WSL 2）自带的多架构支持。
-- **系统级模板需自备基础盘**：`arm64-ubuntu-2404-desktop` 模板已接入系统级轨道（T3.2），但需先将对应 QCOW2 基础盘放到 `DATA_ROOT/base-images/arm64/ubuntu-24.04-desktop.qcow2`；`qdock/qemu-runner:latest` 镜像需本地构建（`docker build --platform linux/amd64 -t qdock/qemu-runner:latest docker/qemu-runner`）或配置 `QDock:QemuRunnerImage`。系统级实例当前已完成容器/差分盘/端口/QMP 生命周期、VNC 字节流代理、SSH 终端桥接、异步就绪探测与串口日志推送，前端桌面视图与产物联动仍待 T3.5。
+- **系统级模板需自备基础盘**：`arm64-ubuntu-2404-desktop` 模板已接入系统级轨道（T3.2–T3.5），但需先将对应 QCOW2 基础盘放到 `DATA_ROOT/base-images/arm64/ubuntu-24.04-desktop.qcow2`；`qdock/qemu-runner:latest` 镜像需本地构建（`docker build --platform linux/amd64 -t qdock/qemu-runner:latest docker/qemu-runner`）或配置 `QDock:QemuRunnerImage`。
+- **noVNC 1.7.0 兼容性说明**：`@novnc/novnc` 1.7.0 默认 `wsProtocols` 为空数组（不在握手时发送 `Sec-WebSocket-Protocol: binary`），因此 `/ws/vnc` 保持默认握手即可直接互通；另外该版本在 `core/util/browser.js` 中使用了顶层 `await`，`web/vite.config.ts` 已将 `build.target` 与 `optimizeDeps.esbuildOptions.target` 设为 `es2022`。
 - **系统级 SSH 终端仅支持密码认证**：凭据来自 `SystemSshUsername` / `SystemSshPassword`（默认 `qdock`/`qdock`），需与所使用基础镜像内 Guest 账户保持一致；尚未支持私钥认证与主机指纹持久化（仅连接 `127.0.0.1` 动态回环端口）。
 - **系统级启动状态与重启对账**：系统级实例创建/重启后停留在 `Starting`，由 `ReadinessProbeService` 每 2 秒探测 SSH Banner，默认 300 秒超时（`SystemStartupTimeoutSeconds`）后标记 `Error` 并强制停止容器；后端重启时启动对账沿用既有策略，将中断的 `Starting` 实例收敛为 `Error` 并清理容器，不跨重启恢复探测。
-- **VNC 连接时机**：`/ws/vnc` 在系统级实例 `Starting` 阶段即允许连接，但若 QEMU 尚未监听 VNC 端口会返回 `503`，前端（T3.5）可在 `Starting` 早期按需重试连接。
+- **VNC 连接时机**：`/ws/vnc` 在系统级实例 `Starting` 阶段即允许连接，但若 QEMU 尚未监听 VNC 端口可能返回 `503` 或立即关闭；前端 `DesktopPane.vue` 在 `Starting` 阶段会自动退避重试（最多 60 次），切换至 `Running`/`Error` 或卸载时停止重试。
 - **串口引导日志仅实时推送**：`SerialLogReceived` 不写入数据库、不缓存历史行，后连接的客户端只能收到订阅之后的日志；前端需在实例进入 `Starting` 后尽早订阅 `/hubs/workspace`。
 - **一次性差分盘容器带 `purpose=disk-provisioning` 标签**：`Qcow2DiskService` 通过一次性 `qdock/qemu-runner` 容器执行 `qemu-img`，启动对账会强制清理残留的 provisioning 容器，Docker 事件监听也会忽略其事件。
 

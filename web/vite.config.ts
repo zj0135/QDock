@@ -50,6 +50,15 @@ function withSessionToken(options: ProxyOptions): ProxyOptions {
 
 export default defineConfig({
   plugins: [vue(), tailwindcss()],
+  build: {
+    // @novnc/novnc 1.7 uses top-level await (supported natively since ES2022).
+    target: 'es2022'
+  },
+  optimizeDeps: {
+    esbuildOptions: {
+      target: 'es2022'
+    }
+  },
   server: {
     host: '127.0.0.1',
     port: 5173,

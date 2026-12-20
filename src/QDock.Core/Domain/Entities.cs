@@ -32,6 +32,7 @@ public sealed class Instance
     public int? VncHostPort { get; set; }
     public int? QmpHostPort { get; set; }
     public string? OverlayPath { get; set; }
+    public string? ArtifactHostPath { get; set; }
     public int CpuCores { get; set; } = 2;
     public long MemoryMb { get; set; } = 2048;
     public DateTimeOffset LastActiveAt { get; set; } = DateTimeOffset.UtcNow;

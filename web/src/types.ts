@@ -70,6 +70,11 @@ export interface BuildLogReceivedEvent {
   line: string
 }
 
+export interface SerialLogReceivedEvent {
+  instanceId: string
+  line: string
+}
+
 export interface HostMetricsUpdatedEvent {
   cpuUsage: number
   memUsedMb: number
@@ -186,6 +191,7 @@ export interface CreateInstanceRequest {
   cpuCores?: number
   memoryMb?: number
   sourceHostPath?: string
+  artifactJobId?: string
 }
 
 export function statusLabel(status: InstanceStatus): string {

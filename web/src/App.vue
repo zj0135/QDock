@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { HubConnection } from '@microsoft/signalr'
 import { api } from './api'
 import { createWorkspaceConnection } from './realtime'
 import ArtifactPanel from './components/ArtifactPanel.vue'
 import BuildLogPane from './components/BuildLogPane.vue'
 import BuildPanel from './components/BuildPanel.vue'
+import DesktopPane from './components/DesktopPane.vue'
 import TerminalPane from './components/TerminalPane.vue'
 import ToastContainer from './components/ToastContainer.vue'
 import {
@@ -22,6 +23,8 @@ import {
   type InstanceItem,
   type InstanceStatusChangedEvent,
   type RealtimeConnectionState,
+  type RuntimeMode,
+  type SerialLogReceivedEvent,
   type TemplatePullAcceptedResponse,
   type TemplatePullProgressEvent,
   type TemplatePullStatus,
@@ -43,10 +46,23 @@ interface BuildLogBuffer {
   loaded: boolean
 }
 
+interface SerialLogBuffer {
+  lines: string[]
+  truncated: boolean
+}
+
+interface BoundArtifactInfo {
+  buildJobId: string
+  arch: string
+  fileName: string
+  relativePath: string
+}
+
 type LeftSidebarTab = 'instances' | 'builds' | 'artifacts'
-type RightWorkspaceTab = 'terminal' | 'build-log'
+type RightWorkspaceTab = 'desktop' | 'terminal' | 'build-log'
 
 const MAX_LOG_LINES = 5000
+const MAX_SERIAL_LOG_LINES = 3000
 const DEFAULT_LOG_TAIL = 2000
 const MAX_TOASTS = 5
 
@@ -61,12 +77,15 @@ const discoveredArtifactArchs = ref<string[]>([])
 const leftTab = ref<LeftSidebarTab>('instances')
 const rightTab = ref<RightWorkspaceTab>('terminal')
 const sidebarOpen = ref(true)
+const createFormRef = ref<HTMLDivElement | null>(null)
 
+const selectedMode = ref<RuntimeMode>(0)
 const selectedArch = ref<string>('arm64')
 const selectedTemplateId = ref<string>('')
 const cpuCores = ref<number>(2)
 const memoryMb = ref<number>(2048)
 const sourceHostPath = ref<string>('')
+const boundArtifact = ref<BoundArtifactInfo | null>(null)
 
 const activeInstanceId = ref<string | null>(null)
 const activeJobId = ref<string | null>(null)
@@ -86,6 +105,7 @@ const pullStates = ref<Record<string, PullUiState>>({})
 const busyInstanceIds = ref<Record<string, boolean>>({})
 const cancellingJobIds = ref<Record<string, boolean>>({})
 const buildLogBuffers = ref<Record<string, BuildLogBuffer>>({})
+const serialLogBuffers = ref<Record<string, SerialLogBuffer>>({})
 const jobArtifactsMap = ref<Record<string, ArtifactItem[]>>({})
 
 const signalrState = ref<RealtimeConnectionState>('disconnected')
@@ -105,9 +125,11 @@ let buildsRefreshPending = false
 let artifactFilterTimer: number | null = null
 
 const availableArchs = computed(() => {
-  const set = new Set(templates.value.filter((t) => t.mode === 0).map((t) => t.arch))
+  const set = new Set(templates.value.filter((t) => t.isEnabled).map((t) => t.arch))
   return Array.from(set)
 })
+
+const isSystemMode = computed(() => selectedMode.value === 1)
 
 const artifactArchOptions = computed(() => {
   const set = new Set<string>([
@@ -119,7 +141,7 @@ const artifactArchOptions = computed(() => {
 })
 
 const filteredTemplates = computed(() =>
-  templates.value.filter((t) => t.mode === 0 && t.arch === selectedArch.value)
+  templates.value.filter((t) => t.isEnabled && t.mode === selectedMode.value && t.arch === selectedArch.value)
 )
 
 const selectedTemplate = computed(
@@ -134,11 +156,31 @@ const selectedPullState = computed(() =>
   selectedTemplateId.value ? pullStates.value[selectedTemplateId.value] ?? null : null
 )
 
-const selectedPulling = computed(() => selectedPullState.value?.status === 'pulling')
+const selectedPulling = computed(() => !isSystemMode.value && selectedPullState.value?.status === 'pulling')
 const isPulling = computed(() => selectedPulling.value)
+
+const isSelectedSystemTemplateReady = computed(() => {
+  if (!isSystemMode.value) return true
+  if (!selectedTemplate.value) return false
+  return selectedTemplateStatus.value?.ready === true
+})
+
+const canCreateInstance = computed(() => {
+  if (creating.value || !selectedTemplateId.value) return false
+  if (isSystemMode.value) {
+    return isSelectedSystemTemplateReady.value
+  }
+  return true
+})
 
 const selectedTemplateStatusText = computed(() => {
   const status = selectedTemplateStatus.value
+  if (selectedTemplate.value?.mode === 1) {
+    if (!status) return '正在检查基础盘...'
+    if (status.error) return '基础盘状态检查失败'
+    if (status.ready) return '基础盘已就绪'
+    return '基础盘缺失，请先准备后再创建'
+  }
   const pull = selectedPullState.value
   if (pull?.status === 'pulling') {
     const percent = pull.progress > 0 ? ` ${Math.round(pull.progress)}%` : ''
@@ -154,6 +196,12 @@ const selectedTemplateStatusText = computed(() => {
 })
 
 const selectedTemplateDotClass = computed(() => {
+  if (selectedTemplate.value?.mode === 1) {
+    const status = selectedTemplateStatus.value
+    if (!status) return 'bg-slate-400 animate-pulse'
+    if (status.ready) return 'bg-emerald-400'
+    return 'bg-rose-400'
+  }
   const pull = selectedPullState.value
   if (pull?.status === 'pulling') return 'bg-amber-400 animate-pulse'
   if (selectedTemplateStatus.value?.ready) return 'bg-emerald-400'
@@ -164,6 +212,21 @@ const selectedTemplateDotClass = computed(() => {
 const activeInstance = computed(
   () => instances.value.find((i) => i.id === activeInstanceId.value) ?? null
 )
+
+const activeSerialBuffer = computed<SerialLogBuffer>(() => {
+  if (!activeInstanceId.value) {
+    return { lines: [], truncated: false }
+  }
+  return serialLogBuffers.value[activeInstanceId.value] ?? { lines: [], truncated: false }
+})
+
+const boundArtifactDisplayDir = computed(() => {
+  if (!boundArtifact.value) return ''
+  const root = health.value?.dataRoot?.replace(/[\\/]+$/, '')
+  if (!root) return `artifacts/${boundArtifact.value.buildJobId}`
+  const sep = root.includes('\\') ? '\\' : '/'
+  return `${root}${sep}artifacts${sep}${boundArtifact.value.buildJobId}`
+})
 
 const activeJob = computed(
   () => buildJobs.value.find((j) => j.id === activeJobId.value) ?? null
@@ -397,6 +460,7 @@ function applyTemplateStatus(id: string, status: TemplateStatusResponse) {
 }
 
 async function refreshTemplateStatus(id: string) {
+  const tplMode = templates.value.find((t) => t.id === id)?.mode ?? 0
   try {
     const status = await api.getTemplateStatus(id)
     applyTemplateStatus(id, status)
@@ -405,7 +469,7 @@ async function refreshTemplateStatus(id: string) {
       ...templateStatus.value,
       [id]: {
         templateId: id,
-        mode: 0,
+        mode: tplMode,
         imageRef: '',
         ready: false,
         error: errorText(err)
@@ -442,7 +506,29 @@ function upsertBuildJob(item: BuildJobItem) {
 }
 
 function canDestroyStatus(status: InstanceItem['status']): boolean {
-  return status === 3 || status === 5 || status === 7
+  return status === 2 || status === 3 || status === 5 || status === 7
+}
+
+function instanceStatusBadgeClass(status: InstanceItem['status']): string {
+  switch (status) {
+    case 3:
+      return 'bg-emerald-500/20 text-emerald-300'
+    case 2:
+      return 'bg-amber-500/20 text-amber-300 animate-pulse'
+    case 1:
+    case 4:
+      return 'bg-sky-500/20 text-sky-300'
+    case 7:
+      return 'bg-rose-500/20 text-rose-300'
+    default:
+      return 'bg-slate-700 text-slate-300'
+  }
+}
+
+function clearSerialLogBuffer(instanceId: string) {
+  if (!(instanceId in serialLogBuffers.value)) return
+  const { [instanceId]: _, ...rest } = serialLogBuffers.value
+  serialLogBuffers.value = rest
 }
 
 async function refreshInstances() {
@@ -453,6 +539,9 @@ async function refreshInstances() {
     instances.value = insts
     if (activeInstanceId.value && !insts.some((i) => i.id === activeInstanceId.value)) {
       activeInstanceId.value = null
+      if (rightTab.value === 'desktop') {
+        rightTab.value = 'terminal'
+      }
     }
   } catch {
     // 保持现有列表，等待下次刷新或 SignalR 事件
@@ -591,11 +680,16 @@ async function refreshAll() {
       const first = filteredTemplates.value[0]
       if (first) {
         selectTemplate(first)
+      } else {
+        selectedTemplateId.value = ''
       }
     }
 
     if (activeInstanceId.value && !insts.some((i) => i.id === activeInstanceId.value)) {
       activeInstanceId.value = null
+      if (rightTab.value === 'desktop') {
+        rightTab.value = 'terminal'
+      }
     }
 
     if (activeJobId.value && rightTab.value === 'build-log') {
@@ -608,11 +702,30 @@ async function refreshAll() {
   }
 }
 
+function selectMode(mode: RuntimeMode) {
+  if (selectedMode.value === mode) return
+  selectedMode.value = mode
+  const inCurrentArch = filteredTemplates.value[0]
+  if (inCurrentArch) {
+    selectTemplate(inCurrentArch)
+    return
+  }
+  const fallback = templates.value.find((t) => t.isEnabled && t.mode === mode)
+  if (fallback) {
+    selectedArch.value = fallback.arch
+    selectTemplate(fallback)
+    return
+  }
+  selectedTemplateId.value = ''
+}
+
 function selectArch(arch: string) {
   selectedArch.value = arch
   const first = filteredTemplates.value[0]
   if (first) {
     selectTemplate(first)
+  } else {
+    selectedTemplateId.value = ''
   }
 }
 
@@ -625,7 +738,50 @@ function selectTemplate(tpl: ImageTemplate) {
 
 function selectInstance(id: string) {
   activeInstanceId.value = id
-  rightTab.value = 'terminal'
+  const inst = instances.value.find((i) => i.id === id)
+  rightTab.value = inst?.mode === 1 ? 'desktop' : 'terminal'
+}
+
+function clearBoundArtifact() {
+  boundArtifact.value = null
+}
+
+async function handleTestInDesktop(artifact: ArtifactItem) {
+  const targetArch = artifact.arch.toLowerCase()
+  const systemTemplate = templates.value.find(
+    (t) => t.isEnabled && t.mode === 1 && t.arch.toLowerCase() === targetArch
+  )
+  if (!systemTemplate) {
+    pushToast(
+      'warning',
+      `暂无 ${artifact.arch.toUpperCase()} 的系统级桌面模板`,
+      '当前未配置该架构的系统级桌面模板，创建表单未变更'
+    )
+    return
+  }
+
+  selectedMode.value = 1
+  selectedArch.value = systemTemplate.arch
+  selectTemplate(systemTemplate)
+  boundArtifact.value = {
+    buildJobId: artifact.buildJobId,
+    arch: artifact.arch,
+    fileName: artifact.fileName,
+    relativePath: artifact.relativePath
+  }
+  leftTab.value = 'instances'
+  sidebarOpen.value = true
+  errorMessage.value = null
+
+  pushToast(
+    'info',
+    '已预填桌面测试配置',
+    `已绑定构建任务 ${artifact.buildJobId} 的产物目录，请确认配置后点击“启动桌面实例”`
+  )
+
+  await nextTick()
+  createFormRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  createFormRef.value?.focus({ preventScroll: true })
 }
 
 function openBuildJobLog(jobId: string) {
@@ -650,6 +806,10 @@ function viewJobArtifacts(jobId: string) {
 }
 
 async function handlePullTemplate(id: string) {
+  const tpl = templates.value.find((t) => t.id === id)
+  if (tpl?.mode === 1) {
+    return
+  }
   errorMessage.value = null
   try {
     const accepted = await api.pullTemplateImage(id)
@@ -664,15 +824,37 @@ async function handlePullTemplate(id: string) {
 }
 
 function handlePullSelectedTemplate() {
-  if (selectedTemplateId.value) {
+  if (selectedTemplateId.value && !isSystemMode.value) {
     void handlePullTemplate(selectedTemplateId.value)
   }
 }
 
 async function ensureTemplateReady(templateId: string): Promise<void> {
+  const tpl = templates.value.find((t) => t.id === templateId)
+  if (tpl?.mode === 1) {
+    const status = await api.getTemplateStatus(templateId)
+    applyTemplateStatus(templateId, status)
+    if (!status.ready) {
+      throw new Error(
+        status.detail
+          ? `基础盘不存在，请先将 QCOW2 基础盘放置到：${status.detail}`
+          : '系统级基础盘未就绪，请先准备基础盘'
+      )
+    }
+    return
+  }
+
   let status = await api.getTemplateStatus(templateId)
   applyTemplateStatus(templateId, status)
   if (status.ready) return
+
+  if (status.mode === 1) {
+    throw new Error(
+      status.detail
+        ? `基础盘不存在，请先将 QCOW2 基础盘放置到：${status.detail}`
+        : '系统级基础盘未就绪，请先准备基础盘'
+    )
+  }
 
   if (status.pullStatus !== 'pulling') {
     const accepted = await api.pullTemplateImage(templateId)
@@ -721,22 +903,43 @@ async function handleCreateInstance() {
   }
 
   const templateId = selectedTemplateId.value
+  const tpl = templates.value.find((t) => t.id === templateId)
+  const creatingSystem = tpl?.mode === 1
+
   creating.value = true
   errorMessage.value = null
   try {
-    // 镜像未就绪时触发后台拉取并等待完成，避免同步阻塞与重复拉取
-    await ensureTemplateReady(templateId)
+    if (creatingSystem) {
+      // 系统级模板仅校验基础盘是否存在，绝不调用 /pull。
+      const status = await api.getTemplateStatus(templateId)
+      applyTemplateStatus(templateId, status)
+      if (!status.ready) {
+        throw new Error(
+          status.detail
+            ? `基础盘不存在，请先将 QCOW2 基础盘放置到：${status.detail}`
+            : '系统级基础盘未就绪，请先准备基础盘'
+        )
+      }
+    } else {
+      // 用户级镜像未就绪时触发后台拉取并等待完成，避免同步阻塞与重复拉取
+      await ensureTemplateReady(templateId)
+    }
     if (disposed) return
 
     const created = await api.createInstance({
       templateId,
       cpuCores: cpu,
       memoryMb: memory,
-      sourceHostPath: sourceHostPath.value.trim() || undefined
+      sourceHostPath: sourceHostPath.value.trim() || undefined,
+      artifactJobId: creatingSystem && boundArtifact.value ? boundArtifact.value.buildJobId : undefined
     })
+    if (creatingSystem) {
+      clearSerialLogBuffer(created.id)
+      boundArtifact.value = null
+    }
     upsertInstance(created)
     activeInstanceId.value = created.id
-    rightTab.value = 'terminal'
+    rightTab.value = created.mode === 1 ? 'desktop' : 'terminal'
   } catch (err) {
     if (disposed) return
     const message = errorText(err)
@@ -793,9 +996,12 @@ async function handleStart(id: string) {
   errorMessage.value = null
   try {
     const updated = await api.startInstance(id)
+    if (updated.mode === 1) {
+      clearSerialLogBuffer(updated.id)
+    }
     upsertInstance(updated)
     activeInstanceId.value = id
-    rightTab.value = 'terminal'
+    rightTab.value = updated.mode === 1 ? 'desktop' : 'terminal'
   } catch (err) {
     const message = errorText(err)
     await refreshAll()
@@ -829,9 +1035,13 @@ async function handleDestroy(id: string) {
   errorMessage.value = null
   try {
     await api.destroyInstance(id)
+    clearSerialLogBuffer(id)
     instances.value = instances.value.filter((i) => i.id !== id)
     if (activeInstanceId.value === id) {
       activeInstanceId.value = null
+      if (rightTab.value === 'desktop') {
+        rightTab.value = 'terminal'
+      }
     }
   } catch (err) {
     const message = errorText(err)
@@ -851,11 +1061,18 @@ function handleInstanceStatusChanged(evt: InstanceStatusChangedEvent) {
 
   if (idx >= 0) {
     if (evt.status === 6) {
+      clearSerialLogBuffer(evt.instanceId)
       instances.value = instances.value.filter((i) => i.id !== evt.instanceId)
       if (activeInstanceId.value === evt.instanceId) {
         activeInstanceId.value = null
+        if (rightTab.value === 'desktop') {
+          rightTab.value = 'terminal'
+        }
       }
       return
+    }
+    if (evt.status === 2 && prevStatus !== 2) {
+      clearSerialLogBuffer(evt.instanceId)
     }
     const current = instances.value[idx]
     instances.value[idx] = {
@@ -873,7 +1090,13 @@ function handleInstanceStatusChanged(evt: InstanceStatusChangedEvent) {
     void refreshInstances()
   }
 
-  if (evt.status === 7 && prevStatus !== 7) {
+  if (evt.status === 3 && prevStatus === 2 && existing?.mode === 1) {
+    pushToast(
+      'success',
+      `桌面实例已就绪：${instName}`,
+      '检测到 SSH Banner，桌面交互与 SSH 终端已解锁'
+    )
+  } else if (evt.status === 7 && prevStatus !== 7) {
     pushToast(
       'error',
       `实例异常：${instName}`,
@@ -899,6 +1122,25 @@ function handleTemplatePullProgress(evt: TemplatePullProgressEvent) {
   })
   if (evt.status !== 'pulling') {
     void refreshTemplateStatus(evt.templateId)
+  }
+}
+
+function handleSerialLogReceived(evt: SerialLogReceivedEvent) {
+  const current = serialLogBuffers.value[evt.instanceId]
+  const nextLines = current ? [...current.lines, evt.line] : [evt.line]
+  let truncated = current?.truncated ?? false
+  let trimmedLines = nextLines
+  if (nextLines.length > MAX_SERIAL_LOG_LINES) {
+    trimmedLines = nextLines.slice(nextLines.length - MAX_SERIAL_LOG_LINES)
+    truncated = true
+  }
+
+  serialLogBuffers.value = {
+    ...serialLogBuffers.value,
+    [evt.instanceId]: {
+      lines: trimmedLines,
+      truncated
+    }
   }
 }
 
@@ -1028,6 +1270,7 @@ function connectWorkspaceHub() {
   connection.on('TemplatePullProgress', handleTemplatePullProgress)
   connection.on('BuildLogReceived', handleBuildLogReceived)
   connection.on('BuildJobStatusChanged', handleBuildJobStatusChanged)
+  connection.on('SerialLogReceived', handleSerialLogReceived)
   connection.on('HostMetricsUpdated', handleHostMetricsUpdated)
 
   connection.onreconnecting(() => {
@@ -1259,10 +1502,42 @@ onBeforeUnmount(() => {
         <!-- Tab 1: Interactive Instances -->
         <div v-show="leftTab === 'instances'" class="flex min-h-0 flex-1 flex-col">
           <!-- Create Form -->
-          <div class="max-h-[60%] shrink-0 overflow-y-auto border-b border-slate-800 p-3.5">
-            <h2 class="mb-2.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
-              交叉打包环境（用户级容器）
+          <div
+            ref="createFormRef"
+            tabindex="-1"
+            class="max-h-[62%] shrink-0 overflow-y-auto border-b border-slate-800 p-3.5 focus:outline-none"
+          >
+            <h2 class="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
+              {{ isSystemMode ? '桌面测试环境（系统级 QEMU）' : '交叉打包环境（用户级容器）' }}
             </h2>
+
+            <!-- Mode switcher -->
+            <div class="mb-2.5 grid grid-cols-2 gap-1 rounded-md border border-slate-800 bg-slate-950/70 p-0.5 text-[11px]">
+              <button
+                type="button"
+                class="rounded px-2 py-1 font-medium transition"
+                :class="
+                  !isSystemMode
+                    ? 'bg-sky-500/20 text-sky-300'
+                    : 'text-slate-400 hover:text-slate-200'
+                "
+                @click="selectMode(0)"
+              >
+                用户级容器
+              </button>
+              <button
+                type="button"
+                class="rounded px-2 py-1 font-medium transition"
+                :class="
+                  isSystemMode
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'text-slate-400 hover:text-slate-200'
+                "
+                @click="selectMode(1)"
+              >
+                系统级桌面
+              </button>
+            </div>
 
             <!-- Arch selector -->
             <div class="mb-2.5">
@@ -1287,8 +1562,16 @@ onBeforeUnmount(() => {
 
             <!-- Template list with glibc/musl badges -->
             <div class="mb-2.5">
-              <label class="mb-1 block text-xs text-slate-400">系统镜像（含 libc 版本）</label>
-              <div class="max-h-40 space-y-1.5 overflow-y-auto pr-1">
+              <label class="mb-1 block text-xs text-slate-400">
+                {{ isSystemMode ? '桌面虚拟机模板（QCOW2 基础盘）' : '系统镜像（含 libc 版本）' }}
+              </label>
+              <div
+                v-if="filteredTemplates.length === 0"
+                class="rounded-md border border-dashed border-slate-800 bg-slate-900/40 px-2.5 py-3 text-center text-[11px] text-slate-500"
+              >
+                当前架构（{{ selectedArch.toUpperCase() }}）暂无可用的{{ isSystemMode ? '系统级桌面' : '用户级容器' }}模板
+              </div>
+              <div v-else class="max-h-40 space-y-1.5 overflow-y-auto pr-1">
                 <button
                   v-for="tpl in filteredTemplates"
                   :key="tpl.id"
@@ -1320,7 +1603,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <!-- Template image readiness -->
+            <!-- Template image / base disk readiness -->
             <div
               v-if="selectedTemplate"
               class="mb-2.5 flex items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-900/60 px-2.5 py-1.5 text-[11px]"
@@ -1332,12 +1615,13 @@ onBeforeUnmount(() => {
                 />
                 <span
                   class="truncate text-slate-300"
-                  :title="selectedTemplateStatus?.error ?? selectedPullState?.message ?? undefined"
+                  :title="selectedTemplateStatus?.error ?? selectedTemplateStatus?.detail ?? selectedPullState?.message ?? undefined"
                 >
                   {{ selectedTemplateStatusText }}
                 </span>
               </div>
               <button
+                v-if="selectedTemplate.mode === 0"
                 type="button"
                 class="shrink-0 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-slate-200 hover:bg-slate-700 disabled:opacity-50"
                 :disabled="selectedPulling || creating"
@@ -1345,9 +1629,29 @@ onBeforeUnmount(() => {
               >
                 {{ selectedPulling ? '拉取中...' : '拉取镜像' }}
               </button>
+              <button
+                v-else
+                type="button"
+                class="shrink-0 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-slate-200 hover:bg-slate-700"
+                @click="refreshTemplateStatus(selectedTemplate.id)"
+              >
+                重新检测
+              </button>
             </div>
             <div
-              v-if="selectedPulling"
+              v-if="isSystemMode && selectedTemplate && selectedTemplateStatus && !selectedTemplateStatus.ready"
+              class="mb-2.5 -mt-1 rounded-md border border-amber-500/30 bg-amber-950/35 px-2.5 py-2 text-[11px] leading-relaxed text-amber-200"
+            >
+              <div class="font-medium">需先准备基础盘（系统级模板不支持自动拉取）</div>
+              <div v-if="selectedTemplateStatus.error" class="mt-0.5 break-all text-rose-300">
+                {{ selectedTemplateStatus.error }}
+              </div>
+              <div v-else-if="selectedTemplateStatus.detail" class="mt-0.5 break-all font-mono text-[10px] text-amber-300/90">
+                期望路径：{{ selectedTemplateStatus.detail }}
+              </div>
+            </div>
+            <div
+              v-if="!isSystemMode && selectedPulling"
               class="mb-2.5 -mt-1.5 h-1 overflow-hidden rounded bg-slate-800"
             >
               <div
@@ -1355,6 +1659,32 @@ onBeforeUnmount(() => {
                 :class="(selectedPullState?.progress ?? 0) <= 0 ? 'w-full animate-pulse opacity-70' : ''"
                 :style="(selectedPullState?.progress ?? 0) > 0 ? { width: `${Math.min(100, selectedPullState?.progress ?? 0)}%` } : undefined"
               />
+            </div>
+
+            <!-- Bound artifact directory notice (system mode only) -->
+            <div
+              v-if="isSystemMode && boundArtifact"
+              class="mb-2.5 rounded-md border border-emerald-500/35 bg-emerald-950/30 px-2.5 py-2 text-[11px]"
+            >
+              <div class="mb-1 flex items-center justify-between gap-2">
+                <span class="font-medium text-emerald-300">已绑定构建产物（只读挂载 /mnt/artifacts）</span>
+                <button
+                  type="button"
+                  class="shrink-0 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-200 hover:bg-emerald-500/20"
+                  @click="clearBoundArtifact"
+                >
+                  清除绑定
+                </button>
+              </div>
+              <div class="font-mono text-[10px] text-slate-300">
+                任务：{{ boundArtifact.buildJobId }} · 架构：{{ boundArtifact.arch.toUpperCase() }}
+              </div>
+              <div class="mt-0.5 break-all font-mono text-[10px] text-slate-400" :title="boundArtifactDisplayDir">
+                目录：{{ boundArtifactDisplayDir }}
+              </div>
+              <div class="mt-0.5 truncate font-mono text-[10px] text-slate-500" :title="boundArtifact.relativePath">
+                触发产物：{{ boundArtifact.fileName }}
+              </div>
             </div>
 
             <!-- CPU & Memory -->
@@ -1382,8 +1712,8 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <!-- Source Host Path -->
-            <div class="mb-2.5">
+            <!-- Source Host Path (user mode only) -->
+            <div v-if="!isSystemMode" class="mb-2.5">
               <label class="mb-1 block text-xs text-slate-400">宿主机源码路径（可选，挂载至 /workspace/src）</label>
               <input
                 v-model="sourceHostPath"
@@ -1395,16 +1725,21 @@ onBeforeUnmount(() => {
 
             <button
               type="button"
-              class="w-full rounded-md bg-sky-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
-              :disabled="creating || !selectedTemplateId"
+              class="w-full rounded-md px-3 py-2 text-xs font-medium text-white transition disabled:cursor-not-allowed disabled:opacity-50"
+              :class="isSystemMode ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-sky-600 hover:bg-sky-500'"
+              :disabled="!canCreateInstance"
               @click="handleCreateInstance"
             >
               {{
                 creating
-                  ? isPulling
-                    ? '正在拉取镜像...'
-                    : '正在拉起容器...'
-                  : '启动交叉打包终端'
+                  ? isSystemMode
+                    ? '正在启动桌面实例...'
+                    : isPulling
+                      ? '正在拉取镜像...'
+                      : '正在拉起容器...'
+                  : isSystemMode
+                    ? '启动桌面实例'
+                    : '启动交叉打包终端'
               }}
             </button>
           </div>
@@ -1440,21 +1775,28 @@ onBeforeUnmount(() => {
                   <span class="truncate text-xs font-medium text-slate-100">{{ inst.name }}</span>
                   <span
                     class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
-                    :class="
-                      inst.status === 3
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : inst.status === 7
-                          ? 'bg-rose-500/20 text-rose-300'
-                          : 'bg-slate-700 text-slate-300'
-                    "
+                    :class="instanceStatusBadgeClass(inst.status)"
                   >
                     {{ statusLabel(inst.status) }}
                   </span>
                 </div>
                 <div class="mb-2 flex items-center gap-2 font-mono text-[11px] text-slate-400">
+                  <span
+                    class="rounded px-1 py-0.2 text-[10px]"
+                    :class="inst.mode === 1 ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-300'"
+                  >
+                    {{ inst.mode === 1 ? '桌面' : '容器' }}
+                  </span>
                   <span class="uppercase">{{ inst.arch }}</span>
                   <span>·</span>
                   <span>{{ inst.cpuCores }}C / {{ inst.memoryMb }}MB</span>
+                </div>
+                <div
+                  v-if="inst.mode === 1 && inst.artifactHostPath"
+                  class="mb-2 truncate font-mono text-[10px] text-slate-500"
+                  :title="`挂载产物目录：${inst.artifactHostPath}`"
+                >
+                  产物: {{ inst.artifactHostPath }}
                 </div>
                 <div
                   v-if="inst.status === 7 && inst.lastError"
@@ -1485,9 +1827,10 @@ onBeforeUnmount(() => {
                     type="button"
                     class="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
                     :disabled="!!busyInstanceIds[inst.id] || !canDestroyStatus(inst.status)"
+                    :title="inst.status === 2 ? '取消启动并销毁实例' : '销毁实例'"
                     @click.stop="handleDestroy(inst.id)"
                   >
-                    销毁
+                    {{ inst.status === 2 ? '取消启动' : '销毁' }}
                   </button>
                 </div>
               </div>
@@ -1522,6 +1865,7 @@ onBeforeUnmount(() => {
           @update:filter-build-job-id="artifactFilterJobId = $event"
           @refresh="refreshArtifacts"
           @open-job-log="openBuildJobLog"
+          @test-in-desktop="handleTestInDesktop"
         />
       </aside>
 
@@ -1530,6 +1874,32 @@ onBeforeUnmount(() => {
         <!-- Workspace View Tabs -->
         <div class="flex shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900/60 px-3">
           <div class="flex items-center gap-1 pt-1 text-xs">
+            <button
+              v-if="activeInstance?.mode === 1"
+              type="button"
+              class="flex items-center gap-2 rounded-t-md border-x border-t px-3 py-1.5 font-medium transition"
+              :class="
+                rightTab === 'desktop'
+                  ? 'border-slate-800 bg-slate-950 text-sky-300'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              "
+              @click="rightTab = 'desktop'"
+            >
+              <span>桌面</span>
+              <span
+                class="h-1.5 w-1.5 rounded-full"
+                :class="
+                  activeInstance.status === 3
+                    ? 'bg-emerald-400'
+                    : activeInstance.status === 2
+                      ? 'bg-amber-400 animate-pulse'
+                      : activeInstance.status === 7
+                        ? 'bg-rose-400'
+                        : 'bg-slate-500'
+                "
+              />
+            </button>
+
             <button
               type="button"
               class="flex items-center gap-2 rounded-t-md border-x border-t px-3 py-1.5 font-medium transition"
@@ -1547,9 +1917,11 @@ onBeforeUnmount(() => {
                 :class="
                   activeInstance.status === 3
                     ? 'bg-emerald-400'
-                    : activeInstance.status === 7
-                      ? 'bg-rose-400'
-                      : 'bg-slate-500'
+                    : activeInstance.status === 2
+                      ? 'bg-amber-400 animate-pulse'
+                      : activeInstance.status === 7
+                        ? 'bg-rose-400'
+                        : 'bg-slate-500'
                 "
               />
             </button>
@@ -1584,6 +1956,39 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <!-- Desktop View (v-show preserves noVNC session across tab switches) -->
+        <div
+          v-if="activeInstance && activeInstance.mode === 1"
+          v-show="rightTab === 'desktop'"
+          class="flex min-h-0 flex-1 flex-col"
+        >
+          <div class="flex shrink-0 items-center justify-between gap-3 border-b border-slate-800 bg-slate-900/40 px-3 py-1.5 text-[11px] text-slate-400">
+            <div class="flex min-w-0 items-center gap-2">
+              <span class="truncate font-medium text-slate-200">{{ activeInstance.name }}</span>
+              <span class="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                桌面
+              </span>
+              <span class="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono uppercase">
+                {{ activeInstance.arch }}
+              </span>
+              <span class="shrink-0">{{ statusLabel(activeInstance.status) }}</span>
+            </div>
+            <div class="flex min-w-0 items-center gap-1.5">
+              <span class="shrink-0 text-slate-500">产物目录（只读挂载）</span>
+              <span class="truncate font-mono text-slate-300" :title="activeInstance.artifactHostPath">
+                {{ activeInstance.artifactHostPath || '—' }}
+              </span>
+            </div>
+          </div>
+
+          <DesktopPane
+            :instance="activeInstance"
+            :serial-lines="activeSerialBuffer.lines"
+            :serial-truncated="activeSerialBuffer.truncated"
+            :visible="rightTab === 'desktop'"
+          />
+        </div>
+
         <!-- Terminal View (v-show preserves Xterm.js session across tab switches) -->
         <div v-show="rightTab === 'terminal'" class="flex min-h-0 flex-1 flex-col">
           <div
@@ -1592,6 +1997,12 @@ onBeforeUnmount(() => {
           >
             <div class="flex min-w-0 items-center gap-2">
               <span class="truncate font-medium text-slate-200">{{ activeInstance.name }}</span>
+              <span
+                class="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px]"
+                :class="activeInstance.mode === 1 ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-300'"
+              >
+                {{ activeInstance.mode === 1 ? '桌面 SSH' : '容器' }}
+              </span>
               <span class="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono uppercase">
                 {{ activeInstance.arch }}
               </span>
@@ -1608,12 +2019,31 @@ onBeforeUnmount(() => {
           <template v-if="activeInstance && activeInstance.status === 3">
             <TerminalPane :instance-id="activeInstance.id" />
           </template>
+          <div
+            v-else-if="activeInstance && activeInstance.mode === 1 && activeInstance.status === 2"
+            class="flex flex-1 flex-col items-center justify-center p-8 text-center"
+          >
+            <div class="mb-2 flex items-center gap-2 text-sm font-medium text-amber-300">
+              <span class="h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
+              <span>系统级实例启动引导中，SSH 终端尚未就绪</span>
+            </div>
+            <p class="mb-4 max-w-md text-xs text-slate-400">
+              SSH 交互终端需等待检测到 SSH Banner 并进入 Running 状态后开放；引导期间可先切换到「桌面」标签观看实时开机画面与串口日志。
+            </p>
+            <button
+              type="button"
+              class="rounded border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-300 transition hover:bg-sky-500/25"
+              @click="rightTab = 'desktop'"
+            >
+              前往桌面视图查看开机进度
+            </button>
+          </div>
           <div v-else class="flex flex-1 flex-col items-center justify-center p-8 text-center">
             <div class="mb-2 text-sm font-medium text-slate-300">
               {{ activeInstance ? `实例当前状态：${statusLabel(activeInstance.status)}` : '未选择运行中的实例' }}
             </div>
             <p class="max-w-md text-xs text-slate-500">
-              在左侧选择目标架构与系统镜像（支持按 glibc / musl 版本筛选），点击“启动交叉打包终端”即可在此处直连异构容器交互终端。
+              在左侧选择目标架构与系统镜像（支持按 glibc / musl 版本筛选），点击“启动交叉打包终端”或“启动桌面实例”即可在此处交互操作。
             </p>
           </div>
         </div>

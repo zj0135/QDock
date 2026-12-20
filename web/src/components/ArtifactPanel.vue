@@ -17,6 +17,7 @@ const emit = defineEmits<{
   'update:filterBuildJobId': [jobId: string]
   refresh: []
   openJobLog: [jobId: string]
+  testInDesktop: [artifact: ArtifactItem]
 }>()
 
 const copiedId = ref<string | null>(null)
@@ -197,7 +198,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <!-- Job Link & Download -->
+          <!-- Job Link & Actions -->
           <div class="flex items-center justify-between gap-2">
             <button
               type="button"
@@ -207,13 +208,23 @@ onBeforeUnmount(() => {
             >
               {{ item.buildJobId }}
             </button>
-            <a
-              :href="buildArtifactDownloadUrl(item.id)"
-              :download="item.fileName"
-              class="shrink-0 rounded border border-sky-500/40 bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-medium text-sky-300 transition hover:bg-sky-500/25"
-            >
-              下载
-            </a>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                class="rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/25"
+                :title="`将任务 ${item.buildJobId} 的产物目录绑定到 ${item.arch.toUpperCase()} 桌面实例`"
+                @click="emit('testInDesktop', item)"
+              >
+                在桌面中测试
+              </button>
+              <a
+                :href="buildArtifactDownloadUrl(item.id)"
+                :download="item.fileName"
+                class="rounded border border-sky-500/40 bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-medium text-sky-300 transition hover:bg-sky-500/25"
+              >
+                下载
+              </a>
+            </div>
           </div>
         </div>
       </div>
