@@ -1,4 +1,9 @@
 import type {
+  ArtifactItem,
+  BuildJobItem,
+  BuildJobStatus,
+  BuildLogsResponse,
+  CreateBuildJobRequest,
   CreateInstanceRequest,
   HealthResponse,
   ImageTemplate,
@@ -103,7 +108,44 @@ export const api = {
   destroyInstance: (id: string) =>
     request<void>(`/api/instances/${encodeURIComponent(id)}`, {
       method: 'DELETE'
-    })
+    }),
+  getBuilds: (status?: BuildJobStatus) => {
+    const query = status !== undefined ? `?status=${encodeURIComponent(String(status))}` : ''
+    return request<BuildJobItem[]>(`/api/builds${query}`)
+  },
+  getBuild: (id: string) =>
+    request<BuildJobItem>(`/api/builds/${encodeURIComponent(id)}`),
+  createBuild: (payload: CreateBuildJobRequest) =>
+    request<BuildJobItem>('/api/builds', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  getBuildLogs: (id: string, tail = 2000) =>
+    request<BuildLogsResponse>(
+      `/api/builds/${encodeURIComponent(id)}/logs?tail=${encodeURIComponent(String(tail))}`
+    ),
+  cancelBuild: (id: string) =>
+    request<{ id: string; message: string }>(`/api/builds/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST'
+    }),
+  getArtifacts: (params?: { arch?: string; buildJobId?: string }) => {
+    const search = new URLSearchParams()
+    if (params?.arch?.trim()) {
+      search.set('arch', params.arch.trim())
+    }
+    if (params?.buildJobId?.trim()) {
+      search.set('buildJobId', params.buildJobId.trim())
+    }
+    const query = search.toString()
+    return request<ArtifactItem[]>(`/api/artifacts${query ? `?${query}` : ''}`)
+  }
+}
+
+export function buildArtifactDownloadUrl(id: string): string {
+  const path = `/api/artifacts/${encodeURIComponent(id)}/download`
+  const token = getSessionToken()
+  if (!token) return path
+  return `${path}?token=${encodeURIComponent(token)}`
 }
 
 export function buildTtyWsUrl(instanceId: string): string {

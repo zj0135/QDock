@@ -22,7 +22,8 @@ let lastSentRows = 0
 const encoder = new TextEncoder()
 
 function sendResize(force = false) {
-  if (!term || !fitAddon) return
+  if (!term || !fitAddon || !containerRef.value) return
+  if (containerRef.value.clientWidth === 0 || containerRef.value.clientHeight === 0) return
   fitAddon.fit()
   if (!ws || ws.readyState !== WebSocket.OPEN) return
   if (!force && term.cols === lastSentCols && term.rows === lastSentRows) return

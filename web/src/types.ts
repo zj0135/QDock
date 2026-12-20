@@ -110,6 +110,76 @@ export interface HealthResponse {
   }
 }
 
+export type BuildJobStatus =
+  | 0 // Pending
+  | 1 // Running
+  | 2 // Succeeded
+  | 3 // Failed
+  | 4 // Cancelled
+
+export type RealtimeConnectionState = 'connected' | 'reconnecting' | 'disconnected'
+
+export type ToastKind = 'success' | 'warning' | 'error' | 'info'
+
+export interface ToastItem {
+  id: number
+  kind: ToastKind
+  title: string
+  detail?: string
+}
+
+export interface ArtifactItem {
+  id: string
+  buildJobId: string
+  arch: string
+  fileName: string
+  relativePath: string
+  sizeBytes: number
+  sha256: string
+  createdAt: string
+  downloadUrl: string
+}
+
+export interface BuildJobItem {
+  id: string
+  instanceId?: string | null
+  templateId: string
+  arch: string
+  sourcePath: string
+  command: string
+  status: BuildJobStatus
+  exitCode?: number | null
+  logFilePath?: string | null
+  startedAt: string
+  finishedAt?: string | null
+  artifactCount: number
+  template?: ImageTemplate | null
+  artifacts?: ArtifactItem[] | null
+}
+
+export interface CreateBuildJobRequest {
+  templateId: string
+  command: string
+  sourcePath?: string
+  cpuCores?: number
+  memoryMb?: number
+}
+
+export interface BuildLogsResponse {
+  jobId: string
+  status: BuildJobStatus
+  lines: string[]
+  truncated: boolean
+}
+
+export interface BuildJobStatusChangedEvent {
+  jobId: string
+  status: BuildJobStatus
+  exitCode?: number | null
+  artifactCount: number
+  message?: string | null
+}
+
 export interface CreateInstanceRequest {
   templateId: string
   name?: string
@@ -130,4 +200,19 @@ export function statusLabel(status: InstanceStatus): string {
     case 7: return 'Error'
     default: return 'Unknown'
   }
+}
+
+export function buildStatusLabel(status: BuildJobStatus): string {
+  switch (status) {
+    case 0: return 'Pending'
+    case 1: return 'Running'
+    case 2: return 'Succeeded'
+    case 3: return 'Failed'
+    case 4: return 'Cancelled'
+    default: return 'Unknown'
+  }
+}
+
+export function isBuildJobActive(status: BuildJobStatus): boolean {
+  return status === 0 || status === 1
 }
