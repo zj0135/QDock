@@ -6,6 +6,7 @@ using QDock.Core.Domain;
 using QDock.Core.Orchestration;
 using QDock.Core.Persistence;
 using QDock.Core.Runtime;
+using QDock.Runtime.Docker;
 
 namespace QDock.Api.Endpoints;
 
@@ -131,6 +132,9 @@ public static class InstanceEndpoints
                 await stateMachine.TransitionAsync(db, instance, InstanceStatus.Starting, "正在启动容器", ct: ct);
 
                 var artifactPath = Path.Combine(options.Value.ArtifactsDir, instance.Id);
+                var overlayHostPath = template.Mode == RuntimeMode.SystemModeDesktop
+                    ? Path.Combine(options.Value.OverlaysDir, $"{instance.Id}.qcow2")
+                    : null;
                 var spec = new InstanceSpec(
                     InstanceId: instance.Id,
                     Arch: template.Arch,
@@ -140,7 +144,7 @@ public static class InstanceEndpoints
                     MemoryMb: memoryMb,
                     SourceHostPath: sourceHostPath,
                     ArtifactHostPath: artifactPath,
-                    OverlayHostPath: null,
+                    OverlayHostPath: overlayHostPath,
                     EntryCommand: req.EntryCommand ?? template.DefaultEntryCmd
                 );
 
@@ -162,6 +166,7 @@ public static class InstanceEndpoints
                         i.SshHostPort = endpoint.SshHostPort;
                         i.VncHostPort = endpoint.VncHostPort;
                         i.QmpHostPort = endpoint.QmpHostPort;
+                        i.OverlayPath = overlayHostPath;
                     },
                     ct: CancellationToken.None);
 
@@ -304,7 +309,27 @@ public static class InstanceEndpoints
                     return Results.Conflict(new { error = message });
                 }
 
-                await stateMachine.TransitionAsync(db, instance, InstanceStatus.Running, ct: CancellationToken.None);
+                if (provider is DockerQemuSystemProvider systemProvider)
+                {
+                    // 系统级动态端口在容器 stop/start 后可能被 Docker 重新分配，需反查并刷新落库端口。
+                    endpoint = await systemProvider.RefreshEndpointAsync(endpoint, ct);
+                    await stateMachine.TransitionAsync(
+                        db,
+                        instance,
+                        InstanceStatus.Running,
+                        mutate: i =>
+                        {
+                            i.SshHostPort = endpoint.SshHostPort;
+                            i.VncHostPort = endpoint.VncHostPort;
+                            i.QmpHostPort = endpoint.QmpHostPort;
+                        },
+                        ct: CancellationToken.None);
+                }
+                else
+                {
+                    await stateMachine.TransitionAsync(db, instance, InstanceStatus.Running, ct: CancellationToken.None);
+                }
+
                 return Results.Ok(InstanceResponse.From(instance, options.Value));
             }
             catch (Exception ex) when (ex is InvalidStateTransitionException or StateConcurrencyConflictException)

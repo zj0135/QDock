@@ -22,8 +22,12 @@ public static class DockerServiceCollectionExtensions
                 .Build();
         });
 
+        services.AddSingleton<Qcow2DiskService>();
+        services.AddSingleton<QmpClient>();
         services.AddSingleton<DockerUserModeProvider>();
         services.AddSingleton<IRuntimeProvider>(sp => sp.GetRequiredService<DockerUserModeProvider>());
+        services.AddSingleton<DockerQemuSystemProvider>();
+        services.AddSingleton<IRuntimeProvider>(sp => sp.GetRequiredService<DockerQemuSystemProvider>());
 
         return services;
     }

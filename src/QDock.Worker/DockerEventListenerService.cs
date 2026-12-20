@@ -376,7 +376,8 @@ public sealed class DockerEventListenerService(
         }
 
         if (attributes.TryGetValue("purpose", out var purpose) &&
-            string.Equals(purpose, "binfmt-registration", StringComparison.Ordinal))
+            (string.Equals(purpose, "binfmt-registration", StringComparison.Ordinal) ||
+             string.Equals(purpose, "disk-provisioning", StringComparison.Ordinal)))
         {
             return true;
         }

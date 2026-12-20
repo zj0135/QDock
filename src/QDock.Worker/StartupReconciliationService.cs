@@ -54,6 +54,7 @@ public sealed class StartupReconciliationService(
 
         var removedOrphans = 0;
         var removedBinfmt = 0;
+        var removedProvisioning = 0;
         var removedBuildContainers = 0;
         var interactiveContainers = new Dictionary<string, List<ContainerListResponse>>(StringComparer.Ordinal);
 
@@ -66,6 +67,15 @@ public sealed class StartupReconciliationService(
                 if (await TryForceRemoveContainerAsync(container.ID, "leftover binfmt-registration", cancellationToken))
                 {
                     removedBinfmt++;
+                }
+                continue;
+            }
+
+            if (IsDiskProvisioningContainer(labels))
+            {
+                if (await TryForceRemoveContainerAsync(container.ID, "leftover disk-provisioning", cancellationToken))
+                {
+                    removedProvisioning++;
                 }
                 continue;
             }
@@ -186,11 +196,12 @@ public sealed class StartupReconciliationService(
         }
 
         logger.LogInformation(
-            "Startup reconciliation completed: inspected {TotalContainers} container(s), removed {Orphans} orphan(s), {BuildContainers} build container(s), {BinfmtContainers} binfmt container(s); converged {BuildJobs} stale build job(s); reconciled {Instances} instance(s).",
+            "Startup reconciliation completed: inspected {TotalContainers} container(s), removed {Orphans} orphan(s), {BuildContainers} build container(s), {BinfmtContainers} binfmt container(s), {ProvisioningContainers} disk-provisioning container(s); converged {BuildJobs} stale build job(s); reconciled {Instances} instance(s).",
             containers.Count,
             removedOrphans,
             removedBuildContainers,
             removedBinfmt,
+            removedProvisioning,
             convergedBuildJobs,
             reconciledInstances);
     }
@@ -465,6 +476,11 @@ public sealed class StartupReconciliationService(
         labels is not null &&
         labels.TryGetValue("purpose", out var purpose) &&
         string.Equals(purpose, "binfmt-registration", StringComparison.Ordinal);
+
+    private static bool IsDiskProvisioningContainer(IDictionary<string, string>? labels) =>
+        labels is not null &&
+        labels.TryGetValue("purpose", out var purpose) &&
+        string.Equals(purpose, "disk-provisioning", StringComparison.Ordinal);
 
     private static bool IsBuildJobContainer(IDictionary<string, string>? labels, out string buildJobId)
     {

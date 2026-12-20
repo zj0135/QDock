@@ -22,6 +22,16 @@ public sealed class QDockOptions
     public string? RegistryMirror { get; set; }
 
     /// <summary>
+    /// 系统级 QEMU 桌面轨道使用的 qemu-runner 镜像（linux/amd64，容器内包含 qemu-system-* 与 qemu-img）。
+    /// </summary>
+    public string QemuRunnerImage { get; set; } = "qdock/qemu-runner:latest";
+
+    /// <summary>
+    /// QMP JSON-RPC 连接/读写超时（秒）。
+    /// </summary>
+    public int QmpTimeoutSeconds { get; set; } = 5;
+
+    /// <summary>
     /// When true, automatically detects the host OS system proxy and injects it into build containers
     /// (rewriting localhost/127.0.0.1 to host.docker.internal).
     /// </summary>
