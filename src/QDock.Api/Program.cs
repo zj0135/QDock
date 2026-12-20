@@ -11,6 +11,7 @@ using QDock.Core.Configuration;
 using QDock.Core.Orchestration;
 using QDock.Core.Persistence;
 using QDock.Runtime.Docker;
+using QDock.Worker;
 using Serilog;
 using Serilog.Events;
 
@@ -81,6 +82,7 @@ builder.Services.AddSingleton<WorkspaceEventPublisher>();
 builder.Services.AddSingleton<IInstanceStateNotifier>(sp => sp.GetRequiredService<WorkspaceEventPublisher>());
 builder.Services.AddSingleton<TemplatePullService>();
 builder.Services.AddSingleton<BuildJobService>();
+builder.Services.AddQDockWorkers();
 
 var app = builder.Build();
 

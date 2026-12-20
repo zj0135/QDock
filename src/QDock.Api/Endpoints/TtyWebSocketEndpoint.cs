@@ -6,6 +6,7 @@ using Docker.DotNet;
 using Docker.DotNet.Models;
 using Microsoft.EntityFrameworkCore;
 using QDock.Core.Domain;
+using QDock.Core.Orchestration;
 using QDock.Core.Persistence;
 
 namespace QDock.Api.Endpoints;
@@ -45,6 +46,7 @@ public static class TtyWebSocketEndpoint
         QDockDbContext db,
         IDockerClient dockerClient,
         IServiceScopeFactory scopeFactory,
+        ActiveSessionTracker activeSessions,
         ILoggerFactory loggerFactory)
     {
         if (!context.WebSockets.IsWebSocketRequest)
@@ -133,112 +135,120 @@ public static class TtyWebSocketEndpoint
 
         using var stream = execStream;
         using var ws = await context.WebSockets.AcceptWebSocketAsync();
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
-        using var sendLock = new SemaphoreSlim(1, 1);
-        var ct = linkedCts.Token;
-
-        long lastTouchTicks = 0;
-        void TouchActivity()
-        {
-            var nowTicks = DateTimeOffset.UtcNow.Ticks;
-            var prev = Interlocked.Read(ref lastTouchTicks);
-            if (nowTicks - prev < ActivityFlushInterval.Ticks)
-            {
-                return;
-            }
-
-            if (Interlocked.CompareExchange(ref lastTouchTicks, nowTicks, prev) == prev)
-            {
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        using var scope = scopeFactory.CreateScope();
-                        var scopedDb = scope.ServiceProvider.GetRequiredService<QDockDbContext>();
-                        await scopedDb.Instances
-                            .Where(i => i.Id == instanceId)
-                            .ExecuteUpdateAsync(s => s.SetProperty(i => i.LastActiveAt, DateTimeOffset.UtcNow));
-                    }
-                    catch
-                    {
-                        // Non-critical telemetry update.
-                    }
-                });
-            }
-        }
-
-        TouchActivity();
-        logger.LogInformation("TTY WebSocket attached to instance {InstanceId} (exec {ExecId})", instanceId, execId);
-
-        var wsToContainerBytes = new ByteCounter();
-        var containerToWsBytes = new ByteCounter();
-
-        var containerToWs = PumpContainerToWsAsync(stream, ws, sendLock, containerToWsBytes, TouchActivity, ct);
-        var wsToContainer = PumpWsToContainerAsync(ws, stream, dockerClient, execId, sendLock, wsToContainerBytes, TouchActivity, logger, ct);
-
-        var completed = await Task.WhenAny(containerToWs, wsToContainer);
-
-        if (completed == containerToWs && ws.State == WebSocketState.Open)
-        {
-            // Container PTY ended (e.g. the user typed `exit`). Send a graceful close frame before
-            // cancelling the receive pump: cancelling ReceiveAsync aborts the WebSocket (client sees 1006).
-            using var closeCts = new CancellationTokenSource(CloseTimeout);
-            await TryCloseOutputAsync(ws, sendLock, closeCts.Token);
-        }
-
-        await linkedCts.CancelAsync();
-
-        var pumps = Task.WhenAll(containerToWs, wsToContainer);
+        activeSessions.Enter(instanceId);
         try
         {
-            await pumps.WaitAsync(PumpShutdownTimeout);
-        }
-        catch (TimeoutException)
-        {
-            logger.LogDebug(
-                "TTY pumps did not stop within {Timeout}; disposing exec stream to unblock them (instance {InstanceId})",
-                PumpShutdownTimeout, instanceId);
-        }
-        catch (OperationCanceledException)
-        {
-            // Expected on normal disconnect.
-        }
-        catch (WebSocketException)
-        {
-            // Expected when client closes abruptly.
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "TTY session error on instance {InstanceId}", instanceId);
-        }
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+            using var sendLock = new SemaphoreSlim(1, 1);
+            var ct = linkedCts.Token;
 
-        if (!pumps.IsCompleted)
-        {
-            // Disposing the exec stream unblocks a read that ignores cancellation.
-            stream.Dispose();
+            long lastTouchTicks = 0;
+            void TouchActivity()
+            {
+                var nowTicks = DateTimeOffset.UtcNow.Ticks;
+                var prev = Interlocked.Read(ref lastTouchTicks);
+                if (nowTicks - prev < ActivityFlushInterval.Ticks)
+                {
+                    return;
+                }
+
+                if (Interlocked.CompareExchange(ref lastTouchTicks, nowTicks, prev) == prev)
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using var scope = scopeFactory.CreateScope();
+                            var scopedDb = scope.ServiceProvider.GetRequiredService<QDockDbContext>();
+                            await scopedDb.Instances
+                                .Where(i => i.Id == instanceId)
+                                .ExecuteUpdateAsync(s => s.SetProperty(i => i.LastActiveAt, DateTimeOffset.UtcNow));
+                        }
+                        catch
+                        {
+                            // Non-critical telemetry update.
+                        }
+                    });
+                }
+            }
+
+            TouchActivity();
+            logger.LogInformation("TTY WebSocket attached to instance {InstanceId} (exec {ExecId})", instanceId, execId);
+
+            var wsToContainerBytes = new ByteCounter();
+            var containerToWsBytes = new ByteCounter();
+
+            var containerToWs = PumpContainerToWsAsync(stream, ws, sendLock, containerToWsBytes, TouchActivity, ct);
+            var wsToContainer = PumpWsToContainerAsync(ws, stream, dockerClient, execId, sendLock, wsToContainerBytes, TouchActivity, logger, ct);
+
+            var completed = await Task.WhenAny(containerToWs, wsToContainer);
+
+            if (completed == containerToWs && ws.State == WebSocketState.Open)
+            {
+                // Container PTY ended (e.g. the user typed `exit`). Send a graceful close frame before
+                // cancelling the receive pump: cancelling ReceiveAsync aborts the WebSocket (client sees 1006).
+                using var closeCts = new CancellationTokenSource(CloseTimeout);
+                await TryCloseOutputAsync(ws, sendLock, closeCts.Token);
+            }
+
+            await linkedCts.CancelAsync();
+
+            var pumps = Task.WhenAll(containerToWs, wsToContainer);
             try
             {
-                await pumps.WaitAsync(TimeSpan.FromSeconds(2));
+                await pumps.WaitAsync(PumpShutdownTimeout);
             }
-            catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or WebSocketException or ObjectDisposedException or IOException)
+            catch (TimeoutException)
             {
-                logger.LogDebug(ex, "TTY pumps ended with an expected error during shutdown (instance {InstanceId})", instanceId);
+                logger.LogDebug(
+                    "TTY pumps did not stop within {Timeout}; disposing exec stream to unblock them (instance {InstanceId})",
+                    PumpShutdownTimeout, instanceId);
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected on normal disconnect.
+            }
+            catch (WebSocketException)
+            {
+                // Expected when client closes abruptly.
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "TTY session cleanup error on instance {InstanceId}", instanceId);
+                logger.LogWarning(ex, "TTY session error on instance {InstanceId}", instanceId);
             }
-        }
 
-        if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            if (!pumps.IsCompleted)
+            {
+                // Disposing the exec stream unblocks a read that ignores cancellation.
+                stream.Dispose();
+                try
+                {
+                    await pumps.WaitAsync(TimeSpan.FromSeconds(2));
+                }
+                catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or WebSocketException or ObjectDisposedException or IOException)
+                {
+                    logger.LogDebug(ex, "TTY pumps ended with an expected error during shutdown (instance {InstanceId})", instanceId);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "TTY session cleanup error on instance {InstanceId}", instanceId);
+                }
+            }
+
+            if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            {
+                using var closeCts = new CancellationTokenSource(CloseTimeout);
+                await TryCloseAsync(ws, sendLock, closeCts.Token);
+            }
+
+            logger.LogInformation(
+                "TTY WebSocket detached from instance {InstanceId} (ws->container {WsToContainerBytes} bytes, container->ws {ContainerToWsBytes} bytes)",
+                instanceId, wsToContainerBytes.Value, containerToWsBytes.Value);
+        }
+        finally
         {
-            using var closeCts = new CancellationTokenSource(CloseTimeout);
-            await TryCloseAsync(ws, sendLock, closeCts.Token);
+            activeSessions.Exit(instanceId);
         }
-
-        logger.LogInformation(
-            "TTY WebSocket detached from instance {InstanceId} (ws->container {WsToContainerBytes} bytes, container->ws {ContainerToWsBytes} bytes)",
-            instanceId, wsToContainerBytes.Value, containerToWsBytes.Value);
     }
 
     private static async Task SendWsAsync(
