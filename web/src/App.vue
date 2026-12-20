@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { HubConnection } from '@microsoft/signalr'
-import { api } from './api'
+import { api, ApiError, clearSessionToken, setSessionToken } from './api'
 import { createWorkspaceConnection } from './realtime'
 import ArtifactPanel from './components/ArtifactPanel.vue'
 import BuildLogPane from './components/BuildLogPane.vue'
@@ -111,6 +111,10 @@ const jobArtifactsMap = ref<Record<string, ArtifactItem[]>>({})
 const signalrState = ref<RealtimeConnectionState>('disconnected')
 const hostMetrics = ref<HostMetricsUpdatedEvent | null>(null)
 const errorMessage = ref<string | null>(null)
+const authRequired = ref(false)
+const tokenInput = ref('')
+const tokenError = ref<string | null>(null)
+const unlocking = ref(false)
 const toasts = ref<ToastItem[]>([])
 
 const pullPollTimers = new Map<string, number>()
@@ -741,10 +745,49 @@ async function refreshAll() {
     if (activeJobId.value && rightTab.value === 'build-log') {
       void loadBuildLogs(activeJobId.value)
     }
+    authRequired.value = false
+    tokenError.value = null
   } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      clearSessionToken()
+      authRequired.value = true
+      errorMessage.value = null
+      disconnectWorkspaceHub()
+      return
+    }
     errorMessage.value = errorText(err)
   } finally {
     loading.value = false
+  }
+}
+
+async function handleUnlock() {
+  const token = tokenInput.value.trim()
+  if (!token) {
+    tokenError.value = '请输入会话 Token'
+    return
+  }
+
+  unlocking.value = true
+  tokenError.value = null
+  setSessionToken(token)
+  try {
+    await api.getTemplates()
+    authRequired.value = false
+    tokenInput.value = ''
+    await refreshAll()
+    if (!disposed && !authRequired.value && !hubConnection) {
+      connectWorkspaceHub()
+    }
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      clearSessionToken()
+      tokenError.value = '会话 Token 无效，请检查 DATA_ROOT/runtime/session-token'
+    } else {
+      tokenError.value = errorText(err)
+    }
+  } finally {
+    unlocking.value = false
   }
 }
 
@@ -1371,19 +1414,26 @@ watch(artifactFilterJobId, () => {
   }, 250)
 })
 
-onMounted(() => {
+function disconnectWorkspaceHub() {
+  const connection = hubConnection
+  hubConnection = null
+  signalrState.value = 'disconnected'
+  if (connection) {
+    void connection.stop()
+  }
+}
+
+onMounted(async () => {
   disposed = false
-  connectWorkspaceHub()
-  void refreshAll()
+  await refreshAll()
+  if (!disposed && !authRequired.value) {
+    connectWorkspaceHub()
+  }
 })
 
 onBeforeUnmount(() => {
   disposed = true
-  const connection = hubConnection
-  hubConnection = null
-  if (connection) {
-    void connection.stop()
-  }
+  disconnectWorkspaceHub()
   for (const timer of pullPollTimers.values()) {
     window.clearInterval(timer)
   }
@@ -2167,6 +2217,45 @@ onBeforeUnmount(() => {
           />
         </div>
       </main>
+    </div>
+
+    <!-- Single-service Session Token Prompt -->
+    <div
+      v-if="authRequired"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm"
+    >
+      <form
+        class="w-full max-w-md rounded-lg border border-slate-800 bg-slate-900 p-6 shadow-2xl"
+        @submit.prevent="handleUnlock"
+      >
+        <div class="mb-1 text-base font-semibold text-sky-400">QDock 会话校验</div>
+        <p class="mb-4 text-xs leading-relaxed text-slate-400">
+          单服务模式下浏览器需提供会话 Token（默认写入
+          <code class="rounded bg-slate-800 px-1 py-0.5 font-mono text-[11px] text-slate-200">DATA_ROOT/runtime/session-token</code>），
+          也可直接通过 <code class="rounded bg-slate-800 px-1 py-0.5 font-mono text-[11px] text-slate-200">?token=...</code> 打开。
+        </p>
+        <label for="qdock-session-token-input" class="mb-1.5 block text-xs text-slate-300">
+          会话 Token
+        </label>
+        <input
+          id="qdock-session-token-input"
+          v-model="tokenInput"
+          type="password"
+          autocomplete="off"
+          placeholder="粘贴会话 Token"
+          class="mb-2 w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+        />
+        <div v-if="tokenError" class="mb-3 rounded border border-rose-500/30 bg-rose-950/60 px-2.5 py-1.5 text-xs text-rose-300">
+          {{ tokenError }}
+        </div>
+        <button
+          type="submit"
+          class="mt-1 w-full rounded-md bg-sky-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+          :disabled="unlocking"
+        >
+          {{ unlocking ? '校验中...' : '进入工作台' }}
+        </button>
+      </form>
     </div>
 
     <!-- Non-blocking Toast Notifications -->

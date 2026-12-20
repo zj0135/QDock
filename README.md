@@ -2,94 +2,65 @@
 
 多架构跨平台仿真与交叉打包可视化平台。
 
-QDock 面向“在单一架构开发机（如 x86_64 Windows / Linux）上开发多目标架构（ARM64、RISC-V、MIPS、LoongArch）软件”的场景：左侧选择目标架构与系统镜像，后端通过 Docker 拉起目标架构容器，右侧在浏览器里用 Xterm.js 直连容器终端，源码目录与产物目录分别挂载到容器的 `/workspace/src` 与 `/workspace/dist`，打包产物直接落盘宿主机。后续阶段规划了基于 QEMU 的系统级完整桌面测试（noVNC + 快照/回滚）。
+QDock 面向“在单一架构开发机（如 x86_64 Windows / Linux）上构建与验证多目标架构（AMD64、ARM64、RISC-V64、MIPS64LE、LoongArch64）软件”的场景。它将 **用户级容器交叉打包** 与 **系统级 QEMU 完整桌面测试** 统一收敛到 Docker Engine 调度与同一个 Web 工作台：左侧选择目标架构、镜像与配额，右侧在浏览器内直连 `Xterm.js` 终端、`noVNC` 图形桌面与实时构建日志，完成“交叉打包 → 产物台账 → 一键挂载桌面验证 → 快照回滚/重置”的闭环。
 
-> **当前进度：第一、二、三阶段（T1.1–T3.5）及第四阶段 T4.1、T4.2 已完成。**
-> 第四阶段 T4.3（单服务部署）**尚未实现**，详见[当前进度与未完成项](#当前进度与未完成项)。
+> 适用定位：单机开发机或可信小团队共享工作台（默认仅监听回环地址，所有业务接口共用同一会话 Token，不包含多租户账号与权限隔离）。
 
 ---
 
 ## 目录
 
-- [核心特性（已实现）](#核心特性已实现)
-- [当前进度与未完成项](#当前进度与未完成项)
+- [运行界面预览](#运行界面预览)
+- [核心特性](#核心特性)
 - [系统架构](#系统架构)
+- [系统运行流程](#系统运行流程)
 - [技术栈](#技术栈)
 - [仓库结构](#仓库结构)
-- [快速开始](#快速开始)
+- [快速开始（开发模式）](#快速开始开发模式)
+- [生产环境单服务部署](#生产环境单服务部署)
+- [系统级镜像与多架构基础盘准备](#系统级镜像与多架构基础盘准备)
 - [配置说明](#配置说明)
 - [数据目录（DATA_ROOT）](#数据目录data_root)
-- [API 与 WebSocket 协议](#api-与-websocket-协议)
+- [接口与通信协议速查](#接口与通信协议速查)
 - [安全设计](#安全设计)
-- [已知问题与实现说明](#已知问题与实现说明)
+- [常见问题排查](#常见问题排查)
+- [实现说明与已知限制](#实现说明与已知限制)
 
 ---
 
-## 核心特性（已实现）
+## 运行界面预览
 
-- **多架构模板目录**：内置 16 个镜像模板（12 个用户级交叉打包模板：amd64 / arm64 / riscv64 的 Debian、Ubuntu、Alpine；4 个系统级桌面预置模板：arm64 / riscv64 / mips64le / loong64），标注 `glibc` / `musl` 版本；支持 `aarch64`/`arm64`、`x86_64`/`amd64`、`mips64el`/`mips64le`、`loongarch64`/`loong64` 别名归一化。
-- **宿主机资源监控（T4.2）**：`HostMetricsService` 零第三方依赖每 3 秒跨平台采集 CPU 使用率（Windows `GetSystemTimes` / Linux `/proc/stat` 计数器差分）与内存用量/总量（复用 `HostQuotaGuard`，Windows `GlobalMemoryStatusEx` / Linux `/proc/meminfo` + cgroup 感知，异常回退 `GC.GetGCMemoryInfo()`），通过 `IHostMetricsNotifier` 经 SignalR `HostMetricsUpdated` 广播，前端顶部状态栏实时展示 CPU、内存余量与活跃实例数。
-- **用户级交叉打包容器**：按 `--platform linux/{arch}` 拉取并启动目标架构容器，挂载产物目录（`/workspace/dist`）、可选源码目录（`/workspace/src`）与按架构隔离的持久化缓存卷（`qdock-cache-{arch}` → `/workspace/.cache`，并注入 `XDG_CACHE_HOME` / `CCACHE_DIR` / `CARGO_HOME` / `PIP_CACHE_DIR` / `NPM_CONFIG_CACHE` / `GOCACHE` / `GOMODCACHE`），启用 `Init=true`（tini 接管 PID 1，优雅停止毫秒级完成），注入 CPU / 内存硬限额与统一标签（`managed-by=qdock`、`instance-id`、`mode=user-build`、`arch`）。拉取后镜像会额外打上架构隔离标签 `qdock-local/{arch}/{image}`，避免多架构模板共用上游 Tag 时互相覆盖。
-- **`binfmt_misc` 自动准备**：Linux 下校验目标架构的 `qemu-user` 注册项必须为 `enabled` 且带 `F`（fix-binary）标志，缺失时加锁并自动拉起一次性特权容器 `tonistiigi/binfmt --install {arch}`（检查退出码、显式清理并带 `managed-by=qdock` 标签）；Windows Docker Desktop 依赖其内置的 binfmt 支持。
-- **浏览器直连终端**：`/ws/tty/{instanceId}` Raw WebSocket 双向桥接终端：用户级实例桥接 Docker exec TTY，系统级实例通过 `SSH.NET` 连接 `127.0.0.1:{SshHostPort}` 并桥接 `ShellStream`；Binary 帧透传终端字节，Text 帧处理 `resize` / `ping` 控制指令；前端集成 Xterm.js（自适应尺寸带防抖与尺寸去重、WebLinks）。
-- **VNC 字节流代理（T3.3）**：`/ws/vnc/{instanceId}` Raw WebSocket 面向系统级 `Starting`/`Running` 实例，后端以 `TcpClient` 连接 `127.0.0.1:{VncHostPort}`，使用 `ArrayPool<byte>.Shared` 双向透传 RFB 二进制帧（内置 websockify 能力，可直接对接 noVNC），复用 Origin/Token 校验、活跃会话统计与 `LastActiveAt` 节流刷新。
-- **实时事件与后台守护（T2.1 / T2.3）**：SignalR Hub `/hubs/workspace` 推送 `InstanceStatusChanged`、`BuildLogReceived`、`SerialLogReceived` 与镜像拉取进度；`InstanceStateMachine` 统一状态机与乐观锁；`HostQuotaGuard` 资源配额；`StartupReconciliationService`（启动对账清理残留一次性/孤儿容器）、`IdleReaperService`（空闲回收）、`DockerEventListenerService`（die / oom / destroy 事件秒级同步）、`ReadinessProbeService`（`Starting` 实例异步就绪探测与串口日志泵）。
-- **一键交叉打包与产物台账（T2.2 / T2.4）**：`POST /api/builds` 后台执行打包并实时流式输出日志，退出码为 0 后自动扫描产物并计算大小与 SHA-256，写入 `Artifacts` 台账，支持 `GET /api/builds`、`GET /api/builds/{id}/logs`、`POST /api/builds/{id}/cancel`、`GET /api/artifacts` 与 `GET /api/artifacts/{id}/download`；前端已接入 SignalR、一键打包表单、产物台账与构建日志标签页。
-- **系统级 QEMU 桌面轨道（T3.1 / T3.2）**：内置 `docker/qemu-runner` 镜像定义（`linux/amd64`，含 `qemu-system-arm/mips/misc`、`qemu-utils` 与 UEFI 固件），`entrypoint.sh` 支持直接透传 `qemu-img` 等命令；`Qcow2DiskService` 通过一次性容器在容器内基于只读 `/base` 基础盘派生 QCOW2 差分盘（宿主机零 `qemu-img` 依赖）；`DockerQemuSystemProvider` 以非特权方式拉起 `qdock/qemu-runner:latest`，动态映射 `127.0.0.1:0` 到容器 `5900/22/4444`（VNC / SSH 转发 / QMP）并 `Inspect` 反查实际端口，`QmpClient` 通过 `127.0.0.1:{QmpHostPort}` 完成 QMP 握手与 `system_powerdown`（超时降级 Docker stop / kill），销毁实例时清理对应差分盘。创建系统级实例前需自行准备 `DATA_ROOT/base-images/{arch}/...qcow2` 基础盘（`/api/templates/{id}/status` 可查看期望路径）。
-- **异步就绪探测与串口引导日志（T3.4）**：系统级实例创建/重启后先停留 `Starting` 并落库容器 ID、端口、差分盘路径与实际挂载产物目录，`ReadinessProbeService` 每 2 秒轮询：确认容器存活，读取 `127.0.0.1:{SshHostPort}` 的 SSH 协议 Banner（必须以 `SSH-` 开头，避免 QEMU SLIRP 仅 TCP 握手造成误判），就绪后经状态机切为 `Running` 并推送 `InstanceStatusChanged`；超过 `SystemStartupTimeoutSeconds`（默认 300 秒）标记 `Error` 并强制停止容器。启动期间为每个系统级实例维护唯一 Docker Logs 串口日志泵（`-serial stdio`），按行经 SignalR `SerialLogReceived` 推送；`DELETE /api/instances/{id}` 支持直接销毁 `Starting` 实例以取消启动。
-- **QMP 在线快照、回滚与一键重置差分盘（T4.1）**：`QmpClient` 扩展 `HumanMonitorCommandAsync`（独立 120 秒超时并识别 HMP `{"return": "..."}` 文本错误）；`DockerQemuSystemProvider` 实现 `ISnapshotCapableProvider`（快照名 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` 防注入校验、VM 状态检查、UEFI `pflash` 兼容性提示）；提供 `GET/POST /api/instances/{id}/snapshots`、`POST /api/instances/{id}/snapshots/{name}/rollback` 与关机态无状态保底 `POST /api/instances/{id}/reset`（按实例串行化，不改动 `base-images/` 与 `artifacts/`，重置后清空失效快照记录）；`DesktopPane.vue` 集成创建快照、快照列表/二次确认回滚与重置差分盘工具栏控制。
-- **实例生命周期**：创建（系统级停留 `Starting` 待 SSH 就绪，用户级直接进入 `Running`）、停止（优雅 / 强制，校验当前状态）、重新启动已停止容器（系统级重启后同样停留 `Starting` 并刷新动态端口）、销毁（支持取消 `Starting` 实例）；实例列表与终端工作台实时展示状态，并显示宿主机产物目录与失败原因。
-- **本地安全校验**：`/api`、`/ws` 统一做 Origin 白名单校验（同源仅在 Host 为回环地址时可信，防 DNS Rebinding），`AllowedHosts` 仅允许回环主机；Session Token 始终启用（未配置时启动生成随机运行期 Token），前端与 Vite 开发代理自动携带。
-- **结构化日志**：Serilog 控制台 + 文件双写，按天滚动写入 `DATA_ROOT/logs/qdock-YYYYMMDD.log`，保留最近 14 天。
-- **健康检查**：`GET /api/health` 返回数据目录、日志目录与 Docker 引擎版本 / 连接状态。
+### 用户级交叉打包工作台与交互终端（ARM64）
 
-## 当前进度与未完成项
+![用户级交叉打包工作台与 ARM64 交互终端](assets/screenshots/workbench-terminal.png)
 
-以设计文档与分步任务清单为准，当前状态如下：
+### 一键交叉打包与实时构建日志
 
-### 第一阶段（MVP）：用户级交叉打包与终端直连闭环
+![一键交叉打包与实时构建日志](assets/screenshots/build-logs.png)
 
-| 任务 | 状态 | 说明 |
-| --- | --- | --- |
-| T1.1 后端解决方案与基础设施配置 | ✅ 已完成 | 4 层项目（`net10.0`）、`QDockOptions`、跨平台 `DockerClient` 工厂、7 个数据子目录自动初始化、`/api/health` |
-| T1.2 核心领域模型与 SQLite 持久化 | ✅ 已完成 | 3 个枚举 + 5 张实体表 + `EnsureCreated` + 预置种子模板（T1.2 初始 13 条，T4.2 补齐至 16 条，仅插入缺失 ID；使用 `EnsureCreated`，尚无 EF Core 迁移） |
-| T1.3 运行时抽象与 `DockerUserModeProvider` | ✅ 已完成 | 镜像拉取与架构隔离标签、容器创建/停止/重启/销毁、就绪探测、REST 接口 |
-| T1.4 `/ws/tty/{instanceId}` 终端直通代理 | ✅ 已完成 | 建链前置校验、分片消息处理、发送串行化、Resize 容错、优雅关闭与超时保护（T3.3 已扩展系统级 SSH 桥接） |
-| T1.5 前端 MVP 工作台与 Xterm.js 联调 | ✅ 已完成 | 左右分栏、模板选择、镜像状态/拉取、配额校验、实例列表、产物目录展示、Xterm 终端 |
+### 产物台账与「在桌面中测试」联动
 
-### 第二阶段：编排加固、一键交叉打包与后台守护（✅ 已完成）
+![产物台账与在桌面中测试联动](assets/screenshots/artifacts-ledger.png)
 
-| 任务 | 状态 | 说明 |
-| --- | --- | --- |
-| T2.1 状态机、配额卫士、SignalR Hub 与后台镜像拉取 | ✅ 已完成 | `InstanceStateMachine` 乐观锁状态机、`HostQuotaGuard` 配额校验、`WorkspaceHub` 实时事件、后台镜像拉取任务 |
-| T2.2 一键自动化打包、产物台账与流式下载 | ✅ 已完成 | `POST/GET /api/builds`、构建日志与取消接口、`WorkspaceArtifactService` 产物扫描与 SHA-256、`GET /api/artifacts` 与流式下载 |
-| T2.3 后台守护服务集群 | ✅ 已完成 | `StartupReconciliationService`、`IdleReaperService`、`DockerEventListenerService` |
-| T2.4 前端 SignalR 实时闭环、打包表单、产物台账与构建日志 | ✅ 已完成 | 实例状态徽章实时刷新、一键打包表单、产物台账筛选/下载、构建日志标签页 |
+### 系统级桌面多架构模板配置（LoongArch64）
 
-### 第三阶段：系统级 QEMU 桌面测试与产物联动（✅ 已完成）
+![系统级桌面多架构模板配置](assets/screenshots/system-desktop-mode.png)
 
-| 任务 | 状态 | 说明 |
-| --- | --- | --- |
-| T3.1 构建多架构专用系统级镜像（`docker/qemu-runner`） | ✅ 已完成 | `docker/qemu-runner` 已实现并可在本地构建 `qdock/qemu-runner:latest`（`linux/amd64`）；`entrypoint.sh` 支持按 `TARGET_ARCH` 组装 QEMU 命令及直接透传 `qemu-img` 等工具命令 |
-| T3.2 `DockerQemuSystemProvider` 与 QCOW2 差分盘管理 | ✅ 已完成 | `Qcow2DiskService`（一次性 `purpose=disk-provisioning` 容器内派生差分盘）、`QmpClient`（`qmp_capabilities` 握手、`system_powerdown`、`query-status`）、`DockerQemuSystemProvider`（非特权 `linux/amd64` 容器、`127.0.0.1:0` 动态三端口、`Inspect` 反查端口、优雅关机降级、销毁清理差分盘）；创建系统级实例前需准备 `base-images/{arch}/...qcow2` 基础盘 |
-| T3.3 `/ws/vnc/{instanceId}` 纯 C# VNC 代理与 SSH 桥接 | ✅ 已完成 | `/ws/vnc/{instanceId}` 允许 `Starting`/`Running` 系统级实例连接，双向透传 RFB 二进制帧（内置 websockify）；`/ws/tty/{instanceId}` 对系统级 `Running` 实例通过 `SSH.NET` 连接 `127.0.0.1:{SshHostPort}` 桥接 `ShellStream`（支持 `resize`/`ping`），用户级 Docker exec 路径保持不变 |
-| T3.4 `ReadinessProbeService` 与串口引导日志推送 | ✅ 已完成 | 系统级实例创建/重启后停留 `Starting` 并落库容器 ID/端口/OverlayPath；`ReadinessProbeService` 每 2 秒校验容器存活并读取 `127.0.0.1:{SshHostPort}` 的 SSH Banner（`SSH-` 前缀），就绪后切 `Running`，超时（`SystemStartupTimeoutSeconds`，默认 300 秒）标记 `Error` 并强制停止容器；`Starting` 期间经 Docker Logs 流式采集串口输出并以 SignalR `SerialLogReceived` 按行推送；支持 `DELETE` 取消 `Starting` 实例 |
-| T3.5 前端 `noVNC` 桌面视图与产物联动 | ✅ 已完成 | 后端新增 `CreateInstanceRequest.ArtifactJobId` 与 `Instance.ArtifactHostPath`（防穿越校验、仅系统级允许且校验任务与目录存在、只读挂载 `/artifacts`）；前端集成 `@novnc/novnc` 1.7.0（`DesktopPane.vue` 支持 `Starting` 预览/自动退避重试、串口引导日志面板、自适应缩放、全屏、`Ctrl+Alt+Del`），左侧新增系统级模式切换/基础盘状态校验与产物台账「在桌面中测试」联动 |
+---
 
-### 第四阶段：快照回滚、多架构扩展与生产加固（进行中）
+## 核心特性
 
-| 任务 | 状态 | 说明 |
-| --- | --- | --- |
-| T4.1 QMP 在线快照、回滚与一键重置差分盘 | ✅ 已完成 | `QmpClient.HumanMonitorCommandAsync`（独立 120s 超时 + HMP 文本错误识别）、`DockerQemuSystemProvider` 实现 `ISnapshotCapableProvider`、`GET/POST /api/instances/{id}/snapshots`、`POST /api/instances/{id}/snapshots/{name}/rollback`、`POST /api/instances/{id}/reset`（复用 `InstanceSnapshots` 表与 `Qcow2DiskService.RecreateOverlayAsync`，按实例串行化）、`DesktopPane.vue` 工具栏集成 |
-| T4.2 宿主机资源监控与多架构模板完善 | ✅ 已完成 | 新增 `IHostMetricsNotifier` 与 `HostMetricsService`（零第三方依赖每 3 秒采集跨平台 CPU/内存，经 SignalR `HostMetricsUpdated` 广播）；扩展 `HostQuotaGuard.DetectHostMemoryUsage()`（Linux `/proc/meminfo` + cgroup 感知、Windows `GlobalMemoryStatusEx`、GC 兜底）；`QDockDbSeeder` 补齐 `riscv64` / `mips64le` / `loong64` 系统级预置模板（共 16 条）；`/api/templates/{id}/status` 复用 `DockerQemuSystemProvider.IsArchitectureSupported` 与 `Qcow2DiskService.ResolveBaseImage` 校验；`DockerUserModeProvider` 增加不支持架构明确报错；前端顶部状态栏实时展示 CPU、内存余量与活跃实例数 |
-| T4.3 生产环境单服务打包与部署文档 | ❌ 未实现 | `QDock.Api` 尚未托管 `web/dist` 静态文件与 SPA Fallback，暂不支持“单后端进程”部署；暂无 `docker/` 打包与生产部署脚本 |
-
-### 其他已知缺口
-
-- 没有 Swagger / OpenAPI UI，接口调试请使用 curl 或前端。
-- 销毁实例只删除容器（系统级实例同时清理对应 `overlays/{instanceId}.qcow2` 差分盘），不会清理 `DATA_ROOT/artifacts/{instanceId}` 下已产生的文件。
-- 实例创建为同步流程（镜像未就绪时会先拉取镜像，耗时较长）；用户级实例启动后经 `ProbeReadyAsync` 直接进入 `Running`，系统级实例在容器启动后停留 `Starting`，由 `ReadinessProbeService` 探测 SSH Banner 后切为 `Running`（超时标记 `Error`）。
-- 设计文档与分步任务清单保存在本地 `docs/` 目录（按仓库约定未纳入版本库）。
+- **双轨异构运行**
+  - **用户级交叉打包容器**：基于宿主机 `binfmt_misc` + `qemu-user` 按 `linux/{arch}` 启动容器，挂载源码目录（`/workspace/src`）、产物目录（`/workspace/dist`）与按架构隔离的持久化缓存卷（`qdock-cache-{arch}` → `/workspace/.cache`），并自动注入常见工具链缓存环境变量（`ccache`、`cargo`、`pip`、`npm`、`go`）。镜像拉取后额外打上 `qdock-local/{arch}/{image}` 隔离标签，避免多架构共用上游 Tag 互相覆盖。
+  - **系统级 QEMU 桌面虚拟机**：以非特权的 `linux/amd64` 专用镜像 `qdock/qemu-runner` 在纯软件 TCG 模式下引导异构操作系统内核与桌面环境，无需 `/dev/kvm` 或宿主机安装 `qemu-img`。QCOW2 差分盘在容器内派生，VNC / SSH / QMP 统一通过 `127.0.0.1` 动态随机端口暴露。
+- **多架构模板目录**：内置 **16 个预置模板**（12 个用户级交叉打包模板：AMD64 / ARM64 / RISC-V64 的 Debian、Ubuntu、Alpine；4 个系统级桌面模板：ARM64 / RISC-V64 / MIPS64LE / LoongArch64），标注 `glibc` / `musl` 版本并支持架构别名归一化（`aarch64`→`arm64`、`x86_64`→`amd64`、`mips64el`→`mips64le`、`loongarch64`→`loong64`）。
+- **浏览器直连交互**
+  - **终端（`/ws/tty/{instanceId}`）**：用户级实例直连 Docker Exec TTY；系统级实例经 `SSH.NET` 桥接虚拟机 `ShellStream`；前端集成 `Xterm.js`（自适应行列尺寸、WebLinks）。
+  - **远程桌面（`/ws/vnc/{instanceId}`）**：内置纯 C# RFB 字节流代理（对接 `noVNC`），系统级实例在 `Starting` 引导期即可观看实时 UEFI / 内核开机画面并同步接收串口引导日志，`Running` 后解锁完整键鼠交互、`Ctrl+Alt+Del`、自适应缩放与全屏。
+- **一键交叉打包与产物闭环**：支持提交一次性打包脚本，实时流式输出日志并落盘归档；任务成功后自动扫描产物、计算大小与 `SHA-256` 入库台账，支持按架构/任务筛选、流式下载以及一键「在桌面中测试」（只读挂载至容器 `/artifacts` → Guest `/mnt/artifacts`）。
+- **快照、回滚与一键重置**：基于 QMP JSON-RPC 提供在线快照（`savevm`）与回滚（`loadvm`），并针对 UEFI `pflash` 等不支持在线快照的场景提供关机态重建干净差分盘的保底重置接口（`POST /api/instances/{id}/reset`）。
+- **编排加固与宿主机监控**：统一状态机（乐观锁落库）、`HostQuotaGuard` 配额防超卖、启动对账（清理孤儿容器）、空闲自动回收、Docker 事件监听（`die` / `oom` / `destroy` 秒级同步），以及零第三方依赖的跨平台宿主机 CPU / 内存监控（每 3 秒经 SignalR 推送并在顶部状态栏实时展示）。
+- **单服务生产部署**：`QDock.Api` 启动时自动检测 `wwwroot/index.html` 并托管前端静态产物与 SPA Fallback 路由，一个后端进程即可对外提供完整 Web 工作台与代理能力。
 
 ---
 
@@ -97,55 +68,151 @@ QDock 面向“在单一架构开发机（如 x86_64 Windows / Linux）上开发
 
 ```mermaid
 flowchart LR
-    subgraph FE["前端（Vue 3 + TypeScript + Tailwind CSS）"]
-        UI["左侧控制面板<br/>模板 / 配额 / 实例列表"]
-        TERM["右侧终端工作区<br/>Xterm.js"]
+    subgraph FE["前端工作台 (Vue 3 + TypeScript + Tailwind CSS)"]
+        UI["左侧面板: 实例 / 一键打包 / 产物台账"]
+        TERM["交互终端 (Xterm.js)"]
+        VNC["桌面画布 (noVNC)"]
+        LOG["构建日志 / 串口日志"]
     end
 
-    subgraph API["QDock.Api（ASP.NET Core）"]
-        REST["REST API<br/>/api/health · /api/templates · /api/instances"]
-        SEC["LocalSecurityMiddleware<br/>Origin 白名单 · SessionToken"]
-        WS["/ws/tty/{instanceId} · /ws/vnc/{instanceId}<br/>Raw WebSocket 终端 / VNC 代理"]
+    subgraph API["QDock.Api (ASP.NET Core / .NET 10)"]
+        SEC["LocalSecurityMiddleware (Origin 白名单 + SessionToken)"]
+        STATIC["静态文件托管与 SPA Fallback (wwwroot)"]
+        REST["REST API (/api/*)"]
+        HUB["SignalR Hub (/hubs/workspace)"]
+        WSTTY["Raw WebSocket (/ws/tty/{id})"]
+        WSVNC["Raw WebSocket (/ws/vnc/{id})"]
     end
 
-    subgraph CORE["QDock.Core"]
-        DB[("SQLite + EF Core 10")]
-        OPT["QDockOptions"]
+    subgraph CORE["QDock.Core & QDock.Worker"]
+        SM["InstanceStateMachine + HostQuotaGuard"]
+        ART["WorkspaceArtifactService"]
+        WORKERS["守护集群: 启动对账 / 就绪探测 / 空闲回收 / Docker 事件 / 宿主机监控"]
+        DB[("SQLite (EF Core 10, WAL)")]
     end
 
     subgraph RT["QDock.Runtime"]
-        PROVIDER["DockerUserModeProvider / DockerQemuSystemProvider"]
+        USER["DockerUserModeProvider"]
+        SYS["DockerQemuSystemProvider + Qcow2DiskService + QmpClient"]
     end
 
-    DK["Docker Engine API<br/>Windows npipe / Linux unix socket"]
-    CTR["目标架构容器<br/>/workspace/src · /workspace/dist · /workspace/.cache"]
+    DOCKER["Docker Engine (Windows npipe / Linux unix socket)"]
+    UCTR["用户级目标架构容器"]
+    SCTR["系统级 qdock/qemu-runner 容器"]
 
     UI --> REST
-    TERM <-->|"Binary 字节 / Text 控制帧"| WS
-    REST --> SEC --> PROVIDER
-    WS --> PROVIDER
-    PROVIDER --> DK --> CTR
-    REST --> DB
-    WS --> DB
+    UI <--> HUB
+    LOG <--> HUB
+    TERM <--> WSTTY
+    VNC <--> WSVNC
+    FE -.-> STATIC
+
+    REST --> SEC --> SM
+    SM --> DB
+    WORKERS --> DB
+    WORKERS --> HUB
+    SM --> HUB
+    REST --> ART
+    WSTTY --> USER
+    WSTTY --> SCTR
+    WSVNC --> SCTR
+
+    SM --> USER --> DOCKER --> UCTR
+    SM --> SYS --> DOCKER --> SCTR
 ```
 
-- **用户级轨道（已实现）**：借助宿主机 Linux 内核（Windows 下为 WSL 2 内核）的 `binfmt_misc` + `qemu-user` 透明翻译异构 ELF，直接拉起目标架构容器，秒级启动。
-- **系统级轨道（T3.1–T3.5 已完成）**：由 `linux/amd64` 的 `qdock/qemu-runner` 容器内 `qemu-system-*` 加载 QCOW2 差分盘与 UEFI 固件，通过 `127.0.0.1` 回环端口暴露 VNC / SSH / QMP；后端实现差分盘派生、容器生命周期、QMP 关机、`/ws/vnc` RFB 字节流代理、`/ws/tty` SSH 终端桥接、`Starting` 就绪探测、串口引导日志 SignalR 推送与 `artifactJobId` 只读产物绑定；前端集成 `noVNC` 桌面画布、启动引导日志与产物台账「在桌面中测试」联动。
+后端采用 4 层项目结构（`net10.0`），职责边界清晰：
+
+| 项目 | 职责 |
+| --- | --- |
+| `src/QDock.Api` | REST 端点、SignalR `WorkspaceHub`、`/ws/tty` 与 `/ws/vnc` 原生 WebSocket 代理、本地安全中间件、`wwwroot` 静态托管与 SPA Fallback |
+| `src/QDock.Core` | 领域实体与枚举、`QDockOptions`、EF Core SQLite `QDockDbContext` 与种子数据、`InstanceStateMachine`、`HostQuotaGuard`、`WorkspaceArtifactService`、核心抽象接口 |
+| `src/QDock.Runtime` | `DockerClient` 跨平台工厂、`DockerUserModeProvider`、`DockerQemuSystemProvider`、`Qcow2DiskService`、`QmpClient` |
+| `src/QDock.Worker` | `StartupReconciliationService`、`ReadinessProbeService`、`IdleReaperService`、`DockerEventListenerService`、`HostMetricsService` |
+
+---
+
+## 系统运行流程
+
+### 1. 双轨运行与产物闭环
+
+```mermaid
+flowchart LR
+    SRC["宿主机源码目录 (/workspace/src)"] --> BUILD["用户级交叉打包容器 (binfmt_misc + qemu-user)"]
+    CACHE["持久化缓存卷 (qdock-cache-{arch})"] --> BUILD
+    BUILD --> DIST["产物目录 (DATA_ROOT/artifacts/{jobId})"]
+    DIST --> SCAN["自动扫描与 SHA-256 入库 (Artifacts 表)"]
+    SCAN --> LEDGER["产物台账: 筛选 / 流式下载"]
+    LEDGER -->|"在桌面中测试 (只读挂载)"| QEMU["系统级 QEMU 桌面 (virtio-9p -> /mnt/artifacts)"]
+    BASE["只读基础盘 (DATA_ROOT/base-images/{arch}/*.qcow2)"] -->|"容器内 qemu-img 派生"| OV["差分盘 (DATA_ROOT/overlays/{id}.qcow2)"]
+    OV --> QEMU
+    QEMU --> SNAP["QMP 在线快照 / 回滚 或 关机态重置差分盘"]
+```
+
+### 2. 系统级桌面实例启动与连接时序
+
+```mermaid
+sequenceDiagram
+    participant FE as 浏览器工作台 (noVNC / Xterm)
+    participant API as QDock.Api
+    participant Q as HostQuotaGuard & 状态机
+    participant RT as Qcow2DiskService & SystemProvider
+    participant CTR as qemu-runner 容器 (QEMU)
+    participant WP as ReadinessProbeService
+
+    FE->>API: POST /api/instances (templateId, artifactJobId?)
+    API->>Q: 串行预扣配额并置为 Provisioning
+    API->>RT: 容器内派生 QCOW2 差分盘并启动 qemu-runner
+    RT->>CTR: 映射 127.0.0.1:0 -> 5900/22/4444，挂载 /base /overlays /artifacts
+    API->>Q: 落库端口与容器 ID，状态进入 Starting
+    API-->>FE: 201 Created (status = Starting)
+
+    par 引导期预览
+        FE->>API: 连接 /ws/vnc/{id}
+        API->>CTR: TCP 透传 RFB 字节流 (观看 UEFI/内核开机画面)
+    and 串口日志推送
+        WP->>CTR: 流式读取 Docker Logs (-serial stdio)
+        WP-->>FE: SignalR SerialLogReceived
+    and 就绪探测 (每 2 秒)
+        WP->>CTR: 探测 127.0.0.1:{SshHostPort} 的 SSH- Banner
+    end
+
+    WP->>Q: 探测通过 -> 状态流转为 Running
+    WP-->>FE: SignalR InstanceStatusChanged (Running)
+    FE->>API: 解锁桌面交互，按需连接 /ws/tty/{id} (SSH.NET)
+```
+
+### 3. 实例生命周期状态流转
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending : 提交创建
+    Pending --> Provisioning : 配额校验通过
+    Pending --> Error : 配额拒绝
+    Provisioning --> Starting : 环境与磁盘就绪
+    Provisioning --> Error : 镜像拉取/派生失败
+    Starting --> Running : 就绪探针通过
+    Starting --> Error : 启动超时或容器崩溃
+    Running --> Stopping : 用户停止 / 空闲回收
+    Running --> Error : OOMKill 或异常退出
+    Stopping --> Stopped : 优雅关机完成 (保留差分盘)
+    Stopped --> Starting : 重新启动
+    Starting --> Destroyed : 取消启动并销毁
+    Running --> Destroyed : 强制销毁
+    Stopped --> Destroyed : 销毁并清理差分盘
+    Error --> Destroyed : 清理异常残留
+    Destroyed --> [*]
+```
+
+---
 
 ## 技术栈
 
-**后端**
-- .NET 10（LTS，`net10.0`）/ ASP.NET Core，4 层项目结构
-- EF Core 10 + SQLite
-- [`Docker.DotNet.Enhanced`](https://github.com/testcontainers/Docker.DotNet) 4.6.0（Docker Engine API 客户端，见[已知问题](#已知问题与实现说明)）
-- CliWrap 3.12（外部进程封装，预留）、SSH.NET 2026.0.1（系统级 SSH 终端桥接）
-- Serilog + `Serilog.Sinks.File`（控制台 + 按天滚动文件日志）
+- **后端**：.NET 10（LTS，`net10.0`）、ASP.NET Core Minimal APIs、SignalR、Raw WebSocket、EF Core 10 + SQLite（WAL）、`Docker.DotNet.Enhanced` 4.6.0、`SSH.NET` 2026.0.1、`CliWrap` 3.12、Serilog
+- **前端**：Vue 3、TypeScript、Vite 6、Tailwind CSS 4、`@xterm/xterm` 5.5（`fit` / `web-links`）、`@novnc/novnc` 1.7、`@microsoft/signalr`
+- **系统级运行镜像**：`debian:trixie-slim`（`linux/amd64`），内置 `qemu-system-arm` / `qemu-system-mips` / `qemu-system-misc`、`qemu-utils` 与各架构 UEFI / OpenSBI / U-Boot 固件
 
-**前端**
-- Vue 3 + TypeScript + Vite 6 + Tailwind CSS 4
-- `@xterm/xterm` 5.5 + `@xterm/addon-fit` + `@xterm/addon-web-links`
-- `@novnc/novnc` 1.7（RFB 远程桌面画布，`web/src/novnc.d.ts` 提供本地最小类型声明）
-- 原生 `WebSocket` + `@microsoft/signalr`
+---
 
 ## 仓库结构
 
@@ -153,25 +220,29 @@ flowchart LR
 QDock/
 ├── QDock.slnx
 ├── README.md
+├── docker/
+│   └── qemu-runner/                    # 系统级多架构 QEMU 运行镜像（Dockerfile / entrypoint.sh）
 ├── src/
-│   ├── QDock.Api/                     # Web API、Raw WebSocket 代理、本地安全中间件
-│   │   ├── Endpoints/                 # TemplateEndpoints / InstanceEndpoints / TtyWebSocketEndpoint / VncWebSocketEndpoint / WebSocketProxyHelpers
-│   │   ├── Middleware/                # LocalSecurityMiddleware（Origin 白名单 + Token）
-│   │   ├── Program.cs                 # 入口：Serilog、DI、健康检查、路由映射
+│   ├── QDock.Api/                      # Web API、SignalR Hub、/ws/tty & /ws/vnc 代理、安全中间件、单服务静态托管
+│   │   ├── Endpoints/                  # Template / Instance / Build / Artifact / TtyWebSocket / VncWebSocket
+│   │   ├── Hubs/                       # WorkspaceHub / WorkspaceEventPublisher
+│   │   ├── Middleware/                 # LocalSecurityMiddleware
+│   │   ├── Services/                   # TemplatePullService / BuildJobService
+│   │   ├── Program.cs                  # 入口、Serilog、DI、静态资源与 SPA Fallback
 │   │   └── appsettings.json
-│   ├── QDock.Core/                    # 领域实体、枚举、QDockOptions、EF Core DbContext、种子数据、IRuntimeProvider
-│   ├── QDock.Runtime/                 # DockerServiceCollectionExtensions、DockerUserModeProvider、DockerQemuSystemProvider、Qcow2DiskService、QmpClient
-│   └── QDock.Worker/                  # 后台守护服务（StartupReconciliationService / ReadinessProbeService / IdleReaperService / DockerEventListenerService / HostMetricsService）
-└── web/                               # 前端工作台（Vue 3 + Vite + Xterm.js + noVNC + SignalR）
-    ├── src/App.vue                    # 左右分栏工作台
-    ├── src/components/                # TerminalPane、DesktopPane、BuildPanel、BuildLogPane、ArtifactPanel、ToastContainer
-    ├── src/api.ts / types.ts / novnc.d.ts
-    └── vite.config.ts                 # 开发代理 /api、/ws、/hubs → 后端（target: es2022 适配 noVNC 1.7）
-docker/
-└── qemu-runner/                       # 系统级 QEMU 运行镜像（Dockerfile / entrypoint.sh）
+│   ├── QDock.Core/                     # 实体、枚举、QDockOptions、DbContext、种子数据、状态机、配额卫士、产物服务
+│   ├── QDock.Runtime/                  # DockerUserModeProvider、DockerQemuSystemProvider、Qcow2DiskService、QmpClient
+│   └── QDock.Worker/                   # 启动对账、就绪探测、空闲回收、Docker 事件监听、宿主机监控
+└── web/                                # 前端工作台（Vue 3 + Vite + Xterm.js + noVNC + SignalR）
+    ├── src/App.vue                     # 左右分栏工作台、顶部监控栏、单服务 Token 解锁弹窗
+    ├── src/components/                 # TerminalPane / DesktopPane / BuildPanel / BuildLogPane / ArtifactPanel / ToastContainer
+    ├── src/api.ts / realtime.ts / types.ts
+    └── vite.config.ts                  # 开发代理（自动注入 session-token，target: es2022 适配 noVNC 1.7）
 ```
 
-## 快速开始
+---
+
+## 快速开始（开发模式）
 
 ### 环境要求
 
@@ -179,8 +250,8 @@ docker/
 - [Node.js 20+](https://nodejs.org/)（含 npm）
 - Docker：
   - Windows：Docker Desktop（WSL 2 后端）
-  - Linux：Docker Engine，非本机架构需能通过 `binfmt_misc` 注册 `qemu-user`（后端会尝试自动执行 `tonistiigi/binfmt`）
-- 首次使用某架构模板时需要联网拉取镜像（或配置镜像加速地址 `RegistryMirror`）
+  - Linux：Docker Engine，异构用户级容器需要 `binfmt_misc` 支持（后端会在缺失时尝试自动运行 `tonistiigi/binfmt --install {arch}`）
+- 首次拉取用户级镜像需要联网（或配置 `QDock:RegistryMirror` / 代理）
 
 ### 1. 启动后端
 
@@ -189,17 +260,13 @@ dotnet restore QDock.slnx
 dotnet run --project src/QDock.Api
 ```
 
-> 默认监听 `http://127.0.0.1:5000`（`launchSettings.json` 与代码兜底一致，且仅绑定回环地址）；也可用 `--urls` 或 `ASPNETCORE_URLS` 显式覆盖。
-
-启动后可验证（`/api/health` 免 Token；其余 `/api`、`/ws` 需要会话 Token）：
+默认仅监听 `http://127.0.0.1:5000`（可通过 `--urls` 或 `ASPNETCORE_URLS` 覆盖）。启动后可通过免鉴权健康检查接口验证：
 
 ```bash
 curl http://127.0.0.1:5000/api/health
 ```
 
-> **会话 Token**：未配置 `QDock:SessionToken` 时，后端每次启动会生成一个随机运行期 Token，并写入 `DATA_ROOT/runtime/session-token`（同时写入启动日志）。开发模式下 Vite 代理会自动读取该文件并注入 `X-QDock-Token`，浏览器端无需感知；直接调用 API 时请读取该文件并通过 `X-QDock-Token` 请求头或 `?token=` 传递。
-
-### 2. 启动前端（开发模式）
+### 2. 启动前端（Vite 开发服务器）
 
 ```bash
 cd web
@@ -207,189 +274,245 @@ npm install
 npm run dev
 ```
 
-浏览器打开 <http://127.0.0.1:5173>：
-- **用户级交叉打包**：左侧「实例 → 用户级容器」选择架构与模板、设置 CPU/内存（可选填写宿主机源码路径），点击“启动交叉打包终端”，右侧即可获得容器交互终端。在终端中写入 `/workspace/dist` 的文件会出现在宿主机 `DATA_ROOT/artifacts/{instanceId}/` 下。
-- **系统级桌面测试与产物联动**：提前将 QCOW2 基础盘放入 `DATA_ROOT/base-images/{arch}/...qcow2`；可在左侧「实例 → 系统级桌面」直接启动，或在「产物台账」点击某构建产物的「在桌面中测试」自动预填对应架构的系统级模板并绑定该任务的产物目录（只读挂载到容器 `/artifacts` → Guest `/mnt/artifacts`）。确认配置后点击“启动桌面实例”，右侧自动切到「桌面」标签，`Starting` 阶段即可通过 `noVNC` 观看实时开机画面与串口引导日志，`Running` 后自动解锁键盘鼠标交互、`Ctrl+Alt+Del` 与 SSH 终端。
+浏览器打开 <http://127.0.0.1:5173> 即可使用。开发模式下 Vite 代理会自动读取 `DATA_ROOT/runtime/session-token` 并注入请求头，无需手动输入 Token（若后端设置了自定义 `QDock__DataRoot`，启动 `npm run dev` 时需传入相同的环境变量）。
 
-前端构建：
+---
+
+## 生产环境单服务部署
+
+将前端构建产物拷贝到 `src/QDock.Api/wwwroot` 后，仅运行一个 `QDock.Api` 进程即可同时提供前端页面、REST API、SignalR Hub 与 WebSocket 代理（无需 Node / Vite 常驻）。`src/QDock.Api/wwwroot/` 已加入 `.gitignore`。
+
+### 1. 构建前端并拷贝到 `src/QDock.Api/wwwroot`
+
+**Windows（PowerShell）**：
+
+```powershell
+cd web
+npm ci
+npm run build
+cd ..
+Remove-Item -Recurse -Force src\QDock.Api\wwwroot -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path src\QDock.Api\wwwroot | Out-Null
+Copy-Item -Recurse -Force web\dist\* src\QDock.Api\wwwroot\
+```
+
+**Linux / macOS（bash）**：
 
 ```bash
 cd web
+npm ci
 npm run build
+cd ..
+rm -rf src/QDock.Api/wwwroot
+mkdir -p src/QDock.Api/wwwroot
+cp -r web/dist/. src/QDock.Api/wwwroot/
 ```
 
-### 3. 常用 API 调试示例
+### 2. 启动单服务后端
+
+**方式 A：源码直接运行**
 
 ```bash
-# 读取运行期会话 Token（Windows 下为 %LOCALAPPDATA%\QDock\runtime\session-token）
-TOKEN=$(cat "$LOCALAPPDATA/QDock/runtime/session-token")
-
-# 查看模板（arch 过滤不区分大小写，aarch64/arm64、x86_64/amd64、mips64el/mips64le、loongarch64/loong64 会自动归一化）
-curl -H "X-QDock-Token: $TOKEN" http://127.0.0.1:5000/api/templates
-
-# 检查模板镜像是否就绪 / 触发拉取
-curl -H "X-QDock-Token: $TOKEN" http://127.0.0.1:5000/api/templates/arm64-alpine-320/status
-curl -X POST -H "X-QDock-Token: $TOKEN" http://127.0.0.1:5000/api/templates/arm64-alpine-320/pull
-
-# 创建实例（CpuCores 1–64 / MemoryMb 256–1048576 可选；SourceHostPath 可选且会前置校验）
-curl -X POST http://127.0.0.1:5000/api/instances \
-  -H "Content-Type: application/json" \
-  -H "X-QDock-Token: $TOKEN" \
-  -d '{"templateId":"arm64-alpine-320","cpuCores":2,"memoryMb":1024}'
-
-# 停止（force=true 为强杀）/ 重新启动 / 销毁
-curl -X POST -H "X-QDock-Token: $TOKEN" "http://127.0.0.1:5000/api/instances/{id}/stop?force=false"
-curl -X POST -H "X-QDock-Token: $TOKEN" "http://127.0.0.1:5000/api/instances/{id}/start"
-curl -X DELETE -H "X-QDock-Token: $TOKEN" http://127.0.0.1:5000/api/instances/{id}
-
-# 系统级实例快照 / 列表 / 回滚 / 关机态重置差分盘
-curl -X POST http://127.0.0.1:5000/api/instances/{id}/snapshots \
-  -H "Content-Type: application/json" \
-  -H "X-QDock-Token: $TOKEN" \
-  -d '{"snapshotName":"clean","description":"initial state"}'
-curl -H "X-QDock-Token: $TOKEN" http://127.0.0.1:5000/api/instances/{id}/snapshots
-curl -X POST -H "X-QDock-Token: $TOKEN" http://127.0.0.1:5000/api/instances/{id}/snapshots/clean/rollback
-curl -X POST -H "X-QDock-Token: $TOKEN" http://127.0.0.1:5000/api/instances/{id}/reset
+dotnet run --project src/QDock.Api
 ```
+
+启动日志出现 `Serving frontend bundle from ...wwwroot (single-service mode).` 即表示已成功挂载前端。若 `wwwroot/index.html` 不存在，服务会自动以纯 API 模式启动。
+
+**方式 B：发布为独立部署目录**
+
+```bash
+dotnet publish src/QDock.Api -c Release -o publish
+cd publish
+./QDock.Api   # Windows 下为 .\QDock.Api.exe
+```
+
+建议通过环境变量固定数据目录与会话 Token：
+
+```bash
+# 示例（Linux）
+export QDock__DataRoot=/var/lib/qdock
+export QDock__SessionToken=<替换为强随机串>
+./QDock.Api
+```
+
+### 3. 浏览器访问与会话 Token 解锁
+
+单服务模式默认仍强制启用 `Origin` 白名单与 `SessionToken` 校验：
+
+- **方式一（推荐，可存为书签）**：打开 `http://127.0.0.1:5000/?token=<TOKEN>`，前端会自动写入当前标签页 `sessionStorage` 并移除地址栏中的 `?token=` 参数。
+- **方式二**：直接打开 `http://127.0.0.1:5000/`，在弹出的「QDock 会话校验」窗口粘贴 `DATA_ROOT/runtime/session-token` 内容（或配置的 `QDock:SessionToken`）后点击「进入工作台」。
+
+静态缓存与回退规则：
+- `index.html` 返回 `Cache-Control: no-cache`，保证发版后浏览器及时获取新入口。
+- `/assets/*` 返回 `Cache-Control: public, max-age=31536000, immutable`。
+- 未匹配的 SPA 路径回退至 `index.html`；`/api/*`、`/ws/*`、`/hubs/*`、非 GET/HEAD 请求及带扩展名的缺失资源（如 `/assets/missing.js`）严格返回 `404`。
+
+> 若需部署到内网服务器供少量可信成员共用，请显式配置 `ASPNETCORE_URLS`、顶层 `AllowedHosts`、`QDock:AllowedOrigins` 与固定 `QDock:SessionToken`，并建议前置 HTTPS 反向代理及内网访问控制。
+
+---
+
+## 系统级镜像与多架构基础盘准备
+
+### 1. 构建 `qdock/qemu-runner:latest` 镜像
+
+系统级桌面轨道依赖 `linux/amd64` 专用运行镜像（`docker/qemu-runner`），使用前需在本地构建（或通过 `QDock:QemuRunnerImage` 指向自定义镜像仓库）：
+
+```bash
+docker build --platform linux/amd64 -t qdock/qemu-runner:latest docker/qemu-runner
+```
+
+### 2. 预置系统级模板与基础盘/固件放置路径
+
+`QDockDbSeeder` 启动时会自动建库并仅插入缺失的模板 ID（共 16 条，不会覆盖或破坏已有 `qdock.db`）。系统级桌面模板需提前将只读 QCOW2 基础盘放入 `DATA_ROOT/base-images/`（容器内只读挂载为 `/base`）：
+
+| 模板 ID | 架构（支持别名） | 宿主机期望基础盘路径 | 默认配额 | `libc` | 镜像内置默认固件 | 可选覆盖固件 / 直启内核 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `arm64-ubuntu-2404-desktop` | `arm64`（`aarch64`） | `DATA_ROOT/base-images/arm64/ubuntu-24.04-desktop.qcow2` | 4C / 4096 MB | glibc 2.39 | `/usr/share/qemu-efi-aarch64/QEMU_EFI.fd`（`-bios`） | `base-images/arm64/QEMU_EFI.fd` 或 `FIRMWARE_PATH` |
+| `riscv64-ubuntu-2404-desktop` | `riscv64` | `DATA_ROOT/base-images/riscv64/ubuntu-24.04-desktop.qcow2` | 4C / 4096 MB | glibc 2.39 | `/usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd` + `RISCV_VIRT_VARS.fd`（`pflash`），回退 OpenSBI `fw_dynamic.bin` | `base-images/riscv64/QEMU_EFI.fd`、`RISCV_VIRT_CODE.fd`、`RISCV_VIRT_VARS.fd` 或 `FIRMWARE_PATH` / `FIRMWARE_VARS_PATH` |
+| `mips64le-debian-12-desktop` | `mips64le`（`mips64el`） | `DATA_ROOT/base-images/mips64le/debian-12-desktop.qcow2` | 4C / 2048 MB | glibc 2.36 | `/usr/lib/u-boot/malta64el/u-boot.bin`（`malta` / `5KEc`） | `base-images/mips64le/QEMU_EFI.fd`、`u-boot.bin` 或 `KERNEL_PATH` / `INITRD_PATH` / `KERNEL_APPEND` |
+| `loong64-debian-12-desktop` | `loong64`（`loongarch64`） | `DATA_ROOT/base-images/loong64/debian-12-desktop.qcow2` | 4C / 4096 MB | glibc 2.36 | `/usr/share/qemu-efi-loongarch64/QEMU_EFI.fd`（`virt` / `la464`） | `base-images/loong64/QEMU_EFI.fd` 或 `FIRMWARE_PATH` |
+
+说明：
+- 用户级交叉打包模板当前预置 `amd64`、`arm64`、`riscv64`；`mips64le` 与 `loong64` 仅预置系统级桌面模板，在左侧「用户级容器」页签选择这两个架构时会正常显示空态提示。
+- 系统级镜像需内置并启用 `sshd`（默认登录凭据见 `SystemSshUsername` / `SystemSshPassword`），若需自动挂载构建产物可配置 Guest 内 `/etc/fstab` 将 `mount_tag=artifacts` 的 `9p` 文件系统挂载至 `/mnt/artifacts`。
+- `GET /api/templates/{id}/status` 会复用 `DockerQemuSystemProvider.IsArchitectureSupported` 与 `Qcow2DiskService.ResolveBaseImage` 校验架构与路径安全性；基础盘缺失时返回 `ready: false` 及 `detail` 期望路径。
+
+---
 
 ## 配置说明
 
-配置文件：`src/QDock.Api/appsettings.json`，节 `QDock`（也可用环境变量覆盖，如 `QDock__DataRoot`、`QDock__DockerEndpoint`）：
+配置文件位于 [src/QDock.Api/appsettings.json](src/QDock.Api/appsettings.json)（`QDock` 节），均可用环境变量覆盖（如 `QDock__DataRoot`、`QDock__RegistryMirror`）：
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `DataRoot` | 空（自动取系统 `LocalApplicationData/QDock`） | 持久化根目录，Windows 下为 `%LOCALAPPDATA%\QDock` |
-| `DockerEndpoint` | 空（Windows：`npipe://./pipe/docker_engine`；Linux：`unix:///var/run/docker.sock`） | Docker Engine 端点覆盖 |
-| `RegistryMirror` | 空 | Docker Hub 镜像加速地址，拉取/解析镜像名时自动改写 |
-| `QemuRunnerImage` | `qdock/qemu-runner:latest` | 系统级 QEMU 桌面轨道使用的 `linux/amd64` 运行镜像（缺失时会尝试拉取） |
-| `QmpTimeoutSeconds` | `5` | QMP 连接/读写超时（秒） |
-| `SystemSshUsername` | `qdock` | 系统级实例 SSH 终端桥接登录用户名（需与 Guest 镜像内账户一致） |
-| `SystemSshPassword` | `qdock` | 系统级实例 SSH 终端桥接登录密码（请勿在生产环境保留默认值，日志不输出） |
-| `SystemSshConnectTimeoutSeconds` | `10` | 系统级实例 SSH 连接与 Shell 创建超时（秒） |
-| `SystemStartupTimeoutSeconds` | `300` | 系统级实例启动就绪探测超时（秒），超时后标记 `Error` 并强制停止容器 |
-| `UseSystemProxy` | `true` | 自动探测宿主机系统代理并注入构建容器环境变量 |
-| `HttpProxy` / `HttpsProxy` / `NoProxy` | 空 / 空 / `localhost,127.0.0.1,host.docker.internal` | 手动指定注入容器的代理；容器内 `127.0.0.1` / `localhost` 代理地址会自动改写为 `host.docker.internal` |
+| `DataRoot` | 空（系统 `LocalApplicationData/QDock`） | 持久化根目录（Windows 下为 `%LOCALAPPDATA%\QDock`） |
+| `DockerEndpoint` | 空（自动探测） | Windows 默认 `npipe://./pipe/docker_engine`，Linux 默认 `unix:///var/run/docker.sock` |
+| `RegistryMirror` | 空 | Docker Hub 镜像加速地址，自动改写官方与社区镜像引用 |
+| `QemuRunnerImage` | `qdock/qemu-runner:latest` | 系统级 QEMU 运行镜像（本地缺失时会尝试拉取） |
+| `QmpTimeoutSeconds` | `5` | QMP 常规指令连接/读写超时（秒） |
+| `SystemSshUsername` / `SystemSshPassword` | `qdock` / `qdock` | 系统级虚拟机 SSH 桥接凭据（生产环境请修改，日志不输出密码） |
+| `SystemSshConnectTimeoutSeconds` | `10` | 系统级 SSH 连接与 Shell 创建超时（秒） |
+| `SystemStartupTimeoutSeconds` | `300` | 系统级启动就绪探测超时（秒），超时标记 `Error` 并强制停止容器 |
+| `UseSystemProxy` | `true` | 自动探测系统代理并注入构建容器（回环代理自动改写为 `host.docker.internal`） |
+| `HttpProxy` / `HttpsProxy` / `NoProxy` | 空 / 空 / `localhost,127.0.0.1,host.docker.internal` | 手动指定容器代理 |
 | `MaxMemoryRatio` | `0.75` | 宿主机内存配额比例上限 |
 | `MaxSystemInstances` | `2` | 系统级实例并发上限 |
 | `UserInstanceIdleMinutes` | `30` | 用户级实例空闲回收阈值（分钟） |
 | `SystemInstanceIdleMinutes` | `120` | 系统级实例空闲回收阈值（分钟） |
-| `AllowedOrigins` | `http://localhost:5173`、`http://127.0.0.1:5173` | 允许的跨源 Origin 白名单 |
-| `AllowedHosts`（顶层） | `localhost;127.0.0.1;[::1]` | ASP.NET Core 主机过滤白名单，仅接受回环 Host |
-| `SessionToken` | 空（启动时生成随机运行期 Token） | `/api`、`/ws` 需携带 `X-QDock-Token` 请求头或 `?token=` 查询参数（`/api/health` 除外）；生效 Token 始终写入 `DATA_ROOT/runtime/session-token`，前端支持 URL `?token=`、`VITE_QDOCK_TOKEN` 与开发代理自动注入 |
+| `AllowedOrigins` | `http://localhost:5173`, `http://127.0.0.1:5173` | 跨源 Origin 白名单（回环同源默认可信） |
+| `AllowedHosts`（顶层） | `localhost;127.0.0.1;[::1]` | ASP.NET Core Host 过滤白名单 |
+| `SessionToken` | 空（启动生成随机 Token） | 会话 Token，始终写入 `DATA_ROOT/runtime/session-token` |
 
-Serilog 配置位于 `appsettings.json` 的 `Serilog` 节（默认 `Information`，`Microsoft.AspNetCore` 与 `Microsoft.EntityFrameworkCore` 降为 `Warning`）。日志文件路径固定为 `DATA_ROOT/logs/qdock-.log`，按天滚动（`qdock-YYYYMMDD.log`），保留 14 个文件。
+Serilog 按天滚动写入 `DATA_ROOT/logs/qdock-YYYYMMDD.log`，默认保留最近 14 天。
+
+---
 
 ## 数据目录（DATA_ROOT）
 
-启动时由 `QDockOptions.EnsureDirectoriesCreated()` 自动创建 7 个子目录：
+后端启动时自动创建 7 个子目录：
 
-| 目录 | 用途 | 当前状态 |
-| --- | --- | --- |
-| `db/` | SQLite 数据库 `qdock.db`（含 `-wal` / `-shm` 文件） | ✅ 使用中：模板与实例数据 |
-| `artifacts/` | 打包产物仓库，按 `{instanceId}` 隔离，bind mount 到容器 `/workspace/dist` | ✅ 使用中 |
-| `logs/` | Serilog 按天滚动日志 `qdock-YYYYMMDD.log` | ✅ 使用中 |
-| `base-images/` | 系统级只读基础盘与固件（如 `arm64/ubuntu-24.04-desktop.qcow2`），只读挂载到容器 `/base` | ✅ 使用中（需自行准备基础盘） |
-| `overlays/` | 系统级实例 QCOW2 差分盘（`{instanceId}.qcow2`），读写挂载到容器 `/overlays` | ✅ 使用中（T3.2） |
-| `runtime/` | 运行时临时文件与当前会话 Token `session-token` | ✅ 使用中 |
-| `caches/` | 宿主机侧按架构编译缓存 | 预留（当前用户级容器使用 Docker 命名卷 `qdock-cache-{arch}`） |
+| 目录 | 用途 |
+| --- | --- |
+| `db/` | SQLite 数据库 `qdock.db`（WAL 模式） |
+| `base-images/` | 系统级只读基础盘与可选覆盖固件（只读挂载到容器 `/base`） |
+| `overlays/` | 系统级实例 QCOW2 差分盘（`{instanceId}.qcow2`，随实例销毁删除） |
+| `artifacts/` | 交互实例与构建任务产物目录（bind mount 到容器 `/workspace/dist` 或 `/artifacts`） |
+| `runtime/` | 运行期临时文件与 `session-token` |
+| `logs/` | Serilog 滚动日志与构建任务日志 |
+| `caches/` | 宿主机缓存目录（当前用户级容器使用 Docker 命名卷 `qdock-cache-{arch}`） |
 
-### 系统级多架构模板、基础盘与固件放置说明
+---
 
-`QDockDbSeeder` 启动时仅插入缺失的模板 ID，不会破坏已有 `qdock.db`。当前预置的 4 个系统级桌面模板如下（`DATA_ROOT/base-images/` 在容器内只读挂载为 `/base`）：
+## 接口与通信协议速查
 
-| 模板 ID | 架构（支持别名） | 基础盘相对路径（`ImageRef`） | 宿主机期望路径 | 默认配额 | `libc` | 默认内置固件（`qdock/qemu-runner`） | 可选覆盖固件 / 直启内核 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `arm64-ubuntu-2404-desktop` | `arm64`（`aarch64`） | `arm64/ubuntu-24.04-desktop.qcow2` | `DATA_ROOT/base-images/arm64/ubuntu-24.04-desktop.qcow2` | 4C / 4096 MB | glibc 2.39 | `/usr/share/qemu-efi-aarch64/QEMU_EFI.fd`（`-bios`） | `base-images/arm64/QEMU_EFI.fd` 或 `FIRMWARE_PATH` |
-| `riscv64-ubuntu-2404-desktop` | `riscv64` | `riscv64/ubuntu-24.04-desktop.qcow2` | `DATA_ROOT/base-images/riscv64/ubuntu-24.04-desktop.qcow2` | 4C / 4096 MB | glibc 2.39 | `/usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd` + `RISCV_VIRT_VARS.fd`（`pflash`），回退 OpenSBI `fw_dynamic.bin` | `base-images/riscv64/QEMU_EFI.fd`、`RISCV_VIRT_CODE.fd`、`RISCV_VIRT_VARS.fd` 或 `FIRMWARE_PATH` / `FIRMWARE_VARS_PATH` |
-| `mips64le-debian-12-desktop` | `mips64le`（`mips64el`） | `mips64le/debian-12-desktop.qcow2` | `DATA_ROOT/base-images/mips64le/debian-12-desktop.qcow2` | 4C / 2048 MB | glibc 2.36 | `/usr/lib/u-boot/malta64el/u-boot.bin`（`malta` / `5KEc`） | `base-images/mips64le/QEMU_EFI.fd`、`u-boot.bin`，或通过 `KERNEL_PATH` / `INITRD_PATH` / `KERNEL_APPEND` 直接引导内核 |
-| `loong64-debian-12-desktop` | `loong64`（`loongarch64`） | `loong64/debian-12-desktop.qcow2` | `DATA_ROOT/base-images/loong64/debian-12-desktop.qcow2` | 4C / 4096 MB | glibc 2.36 | `/usr/share/qemu-efi-loongarch64/QEMU_EFI.fd`（`virt` / `la464`） | `base-images/loong64/QEMU_EFI.fd` 或 `FIRMWARE_PATH` |
+### REST API
 
-**校验说明**：
-- `GET /api/templates?arch=&mode=` 会先通过 `ArchitectureNormalizer` 将 `aarch64`→`arm64`、`x86_64`→`amd64`、`mips64el`→`mips64le`、`loongarch64`→`loong64` 归一化后再过滤。
-- `GET /api/templates/{id}/status`（系统级）复用 `DockerQemuSystemProvider.IsArchitectureSupported` 与 `Qcow2DiskService.ResolveBaseImage`：校验架构支持性与路径防穿越；基础盘缺失时返回 `ready: false` 与宿主机期望路径 `detail`（放置对应 `.qcow2` 后返回 `ready: true`）。
-- 若模板使用当前不支持的架构，用户级 `DockerUserModeProvider` 与系统级 `DockerQemuSystemProvider` 均会返回明确的不支持架构错误信息，而非异常崩溃。
-- `mips64le` / `loong64` 当前仅预置系统级桌面模板，在左侧切换「用户级容器」时选择这两个架构会正常展示空态提示。
-
-## API 与 WebSocket 协议
-
-### REST API（已实现）
+除 `GET /api/health` 外，其余接口均需携带 `X-QDock-Token` 请求头（或 `?token=` / `?access_token=` / `Authorization: Bearer`）。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/api/health` | 健康检查；返回 `status`（`healthy`/`degraded`）、`dataRoot`、`logsDir` 与 `docker` 连接信息 |
-| `GET` | `/api/templates?arch=&mode=` | 模板列表（支持按架构、运行模式过滤；`arch` 自动归一化别名与大小写） |
-| `GET` | `/api/templates/{id}/status` | 模板就绪状态：用户级按目标架构校验镜像（架构隔离标签或匹配 `Architecture`）；系统级按 POSIX 相对路径检查 `base-images/{ImageRef}` |
-| `POST` | `/api/templates/{id}/pull` | 拉取用户级模板对应的 Docker 镜像并打架构隔离标签（同步执行，仅用户级模板） |
-| `GET` | `/api/instances` | 实例列表（排除已销毁，返回 DTO，含 `template` 与 `artifactHostPath`） |
-| `POST` | `/api/instances` | 创建并启动实例；请求体：`templateId`（必填）、`name`、`cpuCores`（1–64）、`memoryMb`（256–1048576）、`sourceHostPath`（前置校验目录存在）、`entryCommand`、`artifactJobId`（可选，仅系统级模板允许：经 `WorkspaceArtifactService.GetJobArtifactDir` 防穿越校验并确认 `BuildJobs` 记录及产物目录存在，只读挂载至 `/artifacts`，非法返回 `400`、不存在返回 `404`；未传时回退 `DATA_ROOT/artifacts/{instanceId}`）；系统级模板需 `base-images/{ImageRef}` 基础盘存在，启动时自动派生差分盘，容器确认运行后保持 `Starting` 并落库容器 ID/端口/差分盘路径/`ArtifactHostPath`，返回 201 `status=Starting`，由 `ReadinessProbeService` 探测 SSH 就绪后切为 `Running`；用户级实例仍直接进入 `Running`；启动失败自动回滚容器 |
-| `POST` | `/api/instances/{id}/start` | 重新启动已停止的实例容器（校验状态，`Destroyed` / 运行中返回 409）；系统级实例重启后刷新动态端口并保持 `Starting` 等待就绪探测，用户级仍直接进入 `Running` |
-| `POST` | `/api/instances/{id}/stop?force=` | 停止实例（校验状态，`Destroyed` / `Stopped` / `Starting` 返回 409）；`force=true` 直接 kill，否则优雅停止（系统级先 QMP `system_powerdown` 等待 30 秒，再降级 Docker stop / kill；用户级等待 10 秒） |
-| `DELETE` | `/api/instances/{id}` | 销毁实例并强制移除容器（系统级同时 best-effort 清理差分盘；不清理 `artifacts/` 下的文件）；支持直接销毁 `Starting` 实例以取消启动并立即停止其串口日志泵 |
-| `GET` | `/api/instances/{id}/snapshots` | 查询系统级实例快照列表（按 `CreatedAt` 倒序，非系统级返回 `400`） |
-| `POST` | `/api/instances/{id}/snapshots` | 为 `Running` 系统级实例创建在线快照（QMP HMP `savevm`）；快照名须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`（非法 `400`），重名或状态不符返回 `409`；UEFI `pflash` 不支持时返回 `422` 且不落库脏记录；成功后写入 `InstanceSnapshots` 并返回 `201` |
-| `POST` | `/api/instances/{id}/snapshots/{name}/rollback` | 将 `Running` 系统级实例回滚至指定快照（QMP HMP `loadvm`）；与创建/重置按实例串行化；快照不存在返回 `404`，状态不符返回 `409`，回滚后检查 `query-status` 并返回 `{ instance, snapshot, vmStatus, paused, message }` |
-| `POST` | `/api/instances/{id}/reset` | 关机态（`Stopped` / `Error`）一键重置差分盘：校验容器未运行后调用 `Qcow2DiskService.RecreateOverlayAsync` 重建干净差分盘（不改动 `base-images/` 与 `artifacts/`），清空该实例 `InstanceSnapshots` 记录，刷新 `LastActiveAt` 并清理 `LastError`，返回 `{ instance, clearedSnapshots, canRestart, message }`（`Error` 状态保持不变） |
-| `POST` / `GET` | `/api/builds`、`/api/builds/{id}`、`/api/builds/{id}/logs`、`POST /api/builds/{id}/cancel` | 一键交叉打包任务提交、查询、日志与取消 |
-| `GET` | `/api/artifacts`、`/api/artifacts/{id}/download` | 产物台账查询与流式下载 |
+| `GET` | `/api/health` | 健康检查（数据/日志目录与 Docker 连接状态） |
+| `GET` | `/api/templates?arch=&mode=` | 模板列表（支持别名归一化与运行模式过滤） |
+| `GET` | `/api/templates/{id}/status` | 镜像/基础盘就绪检测与拉取状态快照 |
+| `POST` | `/api/templates/{id}/pull` | 触发用户级模板镜像后台拉取 |
+| `GET` | `/api/instances` | 查询未销毁实例列表 |
+| `POST` | `/api/instances` | 创建并启动实例（系统级可选传 `artifactJobId` 只读挂载产物） |
+| `POST` | `/api/instances/{id}/start` | 启动已停止的实例（系统级自动刷新动态端口并进入 `Starting`） |
+| `POST` | `/api/instances/{id}/stop?force=` | 停止实例（系统级优先 QMP `system_powerdown`，超时降级 Docker stop/kill） |
+| `DELETE` | `/api/instances/{id}` | 销毁实例并清理容器与差分盘（保留 `artifacts/` 产物，支持取消 `Starting`） |
+| `GET` / `POST` | `/api/instances/{id}/snapshots` | 查询 / 创建系统级实例在线快照（QMP HMP `savevm`） |
+| `POST` | `/api/instances/{id}/snapshots/{name}/rollback` | 回滚系统级实例至指定快照（QMP HMP `loadvm`） |
+| `POST` | `/api/instances/{id}/reset` | 关机态（`Stopped` / `Error`）重建干净差分盘并清空失效快照记录 |
+| `POST` / `GET` | `/api/builds`、`/api/builds/{id}`、`/api/builds/{id}/logs`、`POST /api/builds/{id}/cancel` | 一键交叉打包任务提交、查询、历史日志与取消 |
+| `GET` | `/api/artifacts`、`/api/artifacts/{id}/download` | 产物台账筛选查询与流式下载 |
 
 ### Raw WebSocket
 
-- `/ws/tty/{instanceId}`（仅实例状态为 `Running`；建链前完成容器 exec / SSH 连接，失败返回 409/503 JSON 错误）
-  - 用户级（`UserModeBuild`）：桥接 Docker exec TTY；系统级（`SystemModeDesktop`）：通过 `SSH.NET` 连接 `127.0.0.1:{SshHostPort}` 并桥接 `ShellStream`（用户名/密码由 `SystemSshUsername` / `SystemSshPassword` 配置）。
-  - 客户端 → 服务端 **Binary 帧**：原始终端输入字节（分片按到达顺序透传）。
-  - 客户端 → 服务端 **Text 帧**：JSON 控制指令
-    - `{"type":"resize","cols":120,"rows":36}` → 用户级调用 `ResizeExecTtyAsync`，系统级调用 `ShellStream.ChangeWindowSize`（`cols` 1–1000，`rows` 1–500）
-    - `{"type":"ping"}` → 服务端回复 `{"type":"pong"}`
-  - 服务端 → 客户端 **Binary 帧**：终端输出字节。
-  - 控制帧上限 64 KB；每次收发会节流刷新 `Instances.LastActiveAt`。
-- `/ws/vnc/{instanceId}`（仅系统级 `Starting` / `Running` 实例；复用 Origin 与 Session Token 校验）
-  - 后端 `TcpClient` 连接 `127.0.0.1:{VncHostPort}`，双向透传 RFB 二进制帧（WebSocket Binary 帧，内置 websockify 能力，不解析/改写 RFB，可直接对接 noVNC）；Text 帧忽略。
-  - 非系统级实例、状态不符或无 VNC 端口返回 `409`；后端连接失败/超时返回 `503`；会话期间节流刷新 `Instances.LastActiveAt` 并计入活跃会话。
+- **`/ws/tty/{instanceId}`**（仅 `Running` 状态）：用户级桥接 Docker Exec TTY，系统级通过 `SSH.NET` 桥接 `ShellStream`。Binary 帧透传原始字节，Text 帧传输 JSON 控制指令（`{"type":"resize","cols":120,"rows":36}`、`{"type":"ping"}` → `{"type":"pong"}`）。
+- **`/ws/vnc/{instanceId}`**（仅系统级 `Starting` / `Running`）：后端 `TcpClient` 连接 `127.0.0.1:{VncHostPort}`，双向透传 RFB 二进制帧（内置 websockify）。
 
-### SignalR Hub
+### SignalR Hub (`/hubs/workspace`)
 
-`/hubs/workspace`（需携带 Session Token，浏览器端使用 `access_token` 查询参数）当前推送事件（单对象 camelCase JSON）：
-
-| 事件 | 负载字段 | 说明 |
+| 事件名 | 负载字段（camelCase） | 说明 |
 | --- | --- | --- |
-| `InstanceStatusChanged` | `instanceId`, `status`, `message` | 状态机落库后广播（含 `Starting` / `Running` / `Error` 等） |
-| `TemplatePullProgress` | `templateId`, `status`, `progress`, `message` | 后台镜像拉取进度 |
-| `BuildLogReceived` | `jobId`, `line` | 一键打包实时日志行 |
-| `BuildJobStatusChanged` | `jobId`, `status`, `exitCode`, `artifactCount`, `message` | 打包任务状态变更 |
-| `SerialLogReceived` | `instanceId`, `line` | 系统级实例 `Starting` 引导期间 `-serial stdio` 串口日志行（仅实时推送，无历史回放与持久化） |
-| `HostMetricsUpdated` | `cpuUsage`, `memUsedMb`, `memTotalMb` | 宿主机 CPU 使用率（0–100，保留 1 位小数）与内存已用/总量（MB），由 `HostMetricsService` 每 3 秒推送一次 |
+| `InstanceStatusChanged` | `instanceId`, `status`, `message` | 实例状态变更 |
+| `TemplatePullProgress` | `templateId`, `status`, `progress`, `message` | 镜像拉取进度 |
+| `BuildLogReceived` | `jobId`, `line` | 一键打包实时日志 |
+| `BuildJobStatusChanged` | `jobId`, `status`, `exitCode`, `artifactCount`, `message` | 打包任务终态/状态变更 |
+| `SerialLogReceived` | `instanceId`, `line` | 系统级 `Starting` 阶段串口引导日志（仅实时推送） |
+| `HostMetricsUpdated` | `cpuUsage`, `memUsedMb`, `memTotalMb` | 宿主机 CPU（0–100）与内存用量/总量（MB），每 3 秒推送 |
+
+---
 
 ## 安全设计
 
-- 后端默认仅监听回环地址（`Program.cs` 在未显式配置 URL 时回退 `http://127.0.0.1:5000`），`AllowedHosts` 仅允许 `localhost;127.0.0.1;[::1]`。
-- 容器内应用端口一律不暴露；系统级 VNC / SSH 转发 / QMP 端口仅绑定 `127.0.0.1` 动态随机端口（T3.2 已实现）。
-- `/ws/tty` 与 `/ws/vnc` 代理仅连接实例记录对应的 `127.0.0.1` 上游端口，不接受客户端指定目标地址；SSH 密码与 Session Token 不写入日志。
-- 所有 QDock 创建的容器（含 `tonistiigi/binfmt` 一次性注册容器）携带标签：`managed-by=qdock`、`instance-id`（及 `mode` / `arch` / `purpose`）。
-- `LocalSecurityMiddleware` 对 `/api` 与 `/ws` 生效：
-  - 请求带 `Origin` 时校验同源或命中 `AllowedOrigins`，否则 `403`；同源仅在 `Host` 为回环地址（`localhost` / `127.0.0.0/8` / `::1`）时才可信，防止 DNS Rebinding 绕过；
-  - 会话 Token 始终启用（未配置 `QDock:SessionToken` 时启动生成随机运行期 Token 并写入 `DATA_ROOT/runtime/session-token`），校验 `X-QDock-Token` 请求头或 `token` 查询参数（固定时间比较），否则 `401`（`/api/health` 除外）。
-- 容器不启用特权模式（`tonistiigi/binfmt` 注册容器为一次性特权容器，仅在 Linux 需要时拉起，结束后显式移除）。
+- **回环绑定**：后端默认仅监听 `127.0.0.1:5000`；容器映射端口（VNC / SSH / QMP）统一仅绑定宿主机 `127.0.0.1:0` 动态端口；`/ws/tty` 与 `/ws/vnc` 仅连实例记录的回环端口，拒绝客户端指定目标地址。
+- **防跨站劫持（CSWSH）与越权访问**：`LocalSecurityMiddleware` 统一对 `/api`、`/ws`、`/hubs` 校验 `Origin` 白名单（仅回环 Host 信任同源）和 `SessionToken`（固定时间比较）。未配置 `QDock:SessionToken` 时启动自动生成随机 Token 写入 `DATA_ROOT/runtime/session-token`（Linux 权限 `0600`），日志不输出 Token 与 SSH 密码。
+- **容器隔离与可追踪标签**：所有运行容器均非特权启动（仅 Linux 下注册 `binfmt_misc` 使用一次性特权容器 `tonistiigi/binfmt`，结束后即刻清理），统一携带标签 `managed-by=qdock` 与 `instance-id`（及 `mode` / `arch` / `purpose`）。
 
-## 已知问题与实现说明
+---
 
-- **Docker 客户端库使用 `Docker.DotNet.Enhanced` 4.6.0**：上游 `Docker.DotNet` 最新正式版停留在 2023 年的 `3.125.15`，其 exec hijack 请求不发送 `Connection: Upgrade` / `Upgrade: tcp` 且不接受 `101 Switching Protocols`。在 Windows Docker Desktop 的 npipe 代理下会导致终端可显示提示符但键入内容无法到达容器 stdin（上游 issue #618、#664）。`Docker.DotNet.Enhanced` 由 Testcontainers 团队维护，已修复该握手并持续跟进 Docker Engine API（4.6.0 对应 API v29.8.0，兼容 `net10.0`）。
-- **数据库初始化使用 `EnsureCreated`，并启用 WAL**：启动时执行 `PRAGMA journal_mode=WAL`，每个连接通过拦截器应用 `PRAGMA synchronous=NORMAL`；尚未引入 EF Core Migrations。T3.5 在 `Instances` 表新增了可空 `ArtifactHostPath` 列，升级后需要删除旧的 `DATA_ROOT/db/qdock.db` 重建（旧库直接打开会因缺少列报错）。
-- **多架构镜像隔离标签**：拉取后镜像会打上 `qdock-local/{arch}/{image}` 本地标签并以该标签创建容器；Docker Desktop 的 containerd 镜像存储下 `inspect.Architecture` 对多架构索引返回默认平台，因此模板就绪以架构隔离标签是否存在为准（手动拉取的单架构镜像仍校验 `Architecture` 与 `Os`）。
-- **Windows 下不自动注册 binfmt**：`EnsureEnvironmentAsync` 仅在 Linux 上检测并注册 `binfmt_misc`，Windows 依赖 Docker Desktop（WSL 2）自带的多架构支持。
-- **系统级模板需自备基础盘**：`arm64-ubuntu-2404-desktop`、`riscv64-ubuntu-2404-desktop`、`mips64le-debian-12-desktop`、`loong64-debian-12-desktop` 均已接入系统级轨道，需先将对应 QCOW2 基础盘放到 `DATA_ROOT/base-images/{arch}/...qcow2`（详见上方表格）；`qdock/qemu-runner:latest` 镜像需本地构建（`docker build --platform linux/amd64 -t qdock/qemu-runner:latest docker/qemu-runner`）或配置 `QDock:QemuRunnerImage`。
-- **noVNC 1.7.0 兼容性说明**：`@novnc/novnc` 1.7.0 默认 `wsProtocols` 为空数组（不在握手时发送 `Sec-WebSocket-Protocol: binary`），因此 `/ws/vnc` 保持默认握手即可直接互通；另外该版本在 `core/util/browser.js` 中使用了顶层 `await`，`web/vite.config.ts` 已将 `build.target` 与 `optimizeDeps.esbuildOptions.target` 设为 `es2022`。
-- **系统级 SSH 终端仅支持密码认证**：凭据来自 `SystemSshUsername` / `SystemSshPassword`（默认 `qdock`/`qdock`），需与所使用基础镜像内 Guest 账户保持一致；尚未支持私钥认证与主机指纹持久化（仅连接 `127.0.0.1` 动态回环端口）。
-- **系统级启动状态与重启对账**：系统级实例创建/重启后停留在 `Starting`，由 `ReadinessProbeService` 每 2 秒探测 SSH Banner，默认 300 秒超时（`SystemStartupTimeoutSeconds`）后标记 `Error` 并强制停止容器；后端重启时启动对账沿用既有策略，将中断的 `Starting` 实例收敛为 `Error` 并清理容器，不跨重启恢复探测。
-- **VNC 连接时机**：`/ws/vnc` 在系统级实例 `Starting` 阶段即允许连接，但若 QEMU 尚未监听 VNC 端口可能返回 `503` 或立即关闭；前端 `DesktopPane.vue` 在 `Starting` 阶段会自动退避重试（最多 60 次），切换至 `Running`/`Error` 或卸载时停止重试。
-- **串口引导日志仅实时推送**：`SerialLogReceived` 不写入数据库、不缓存历史行，后连接的客户端只能收到订阅之后的日志；前端需在实例进入 `Starting` 后尽早订阅 `/hubs/workspace`。
-- **一次性差分盘容器带 `purpose=disk-provisioning` 标签**：`Qcow2DiskService` 通过一次性 `qdock/qemu-runner` 容器执行 `qemu-img`，启动对账会强制清理残留的 provisioning 容器，Docker 事件监听也会忽略其事件。
-- **UEFI `pflash` 在线快照兼容性说明**：ARM64（`entrypoint.sh` 使用 `-bios QEMU_EFI.fd`）支持 QMP HMP `savevm` / `loadvm`；但 RISC-V64 等使用可写 `pflash`（`RISCV_VIRT_VARS.fd`）的架构在 QEMU 执行 `savevm` / `loadvm` 时会返回 `Error: Device 'pflash1' is writable but does not support snapshots`（QMP 顶层仍为 `{"return": "..."}`）。`QmpClient.HumanMonitorCommandAsync` 会识别此类 HMP 错误文本，API 返回 `422` 并提示使用关机态无状态保底方案 `POST /api/instances/{id}/reset`（重建干净差分盘）。
-- **重置差分盘与状态机约束**：`POST /api/instances/{id}/reset` 遵循现有 `InstanceStateMachine` 约束（仅允许 `Error -> Destroyed`，不破坏既有状态图）。`Stopped` 实例重置后可立即调用 `POST /api/instances/{id}/start` 干净启动；`Error` 实例重置后清理 `LastError` 与历史快照记录，但状态保持 `Error`（如需运行请销毁后重建）。
+## 常见问题排查
+
+1. **`Docker 未连接` 或容器操作报错**
+   - Windows：确认 Docker Desktop 已启动并启用 WSL 2 后端（`npipe://./pipe/docker_engine`）。
+   - Linux：确认 `dockerd` 已运行且当前用户具备 `/var/run/docker.sock` 读写权限（或通过 `QDock__DockerEndpoint` 指定端点）。
+   - 可访问免鉴权的 `http://127.0.0.1:5000/api/health` 查看 `docker.endpoint` 与具体错误。
+2. **打开 `http://127.0.0.1:5000/` 提示「QDock 会话校验」或接口返回 `401`**
+   - 读取当前进程写入的 `DATA_ROOT/runtime/session-token` 输入解锁，或用 `http://127.0.0.1:5000/?token=<TOKEN>` 打开；未配置固定 `QDock:SessionToken` 时重启后端会生成新 Token。
+   - 开发模式下若后端自定义了 `QDock__DataRoot`，启动 `npm run dev` 时需同步传入相同的 `QDock__DataRoot`。
+3. **返回 `403 Origin not allowed` 或拒绝非回环 Host**
+   - 默认仅信任回环地址同源请求；如需通过其他主机名访问，请显式配置 `QDock:AllowedOrigins` 与顶层 `AllowedHosts`。
+4. **用户级镜像拉取慢/失败，或启动异构容器报 `exec format error`**
+   - 配置 `QDock:RegistryMirror` 或确认系统代理可用（`UseSystemProxy=true`）。
+   - Linux 宿主机需启用带 `F`（fix-binary）标志的 `binfmt_misc` 注册项；Windows 依赖 Docker Desktop 内置 `binfmt`。
+5. **系统级桌面提示「基础盘缺失」或找不到 `qdock/qemu-runner:latest`**
+   - 按上文表格将 `.qcow2` 基础盘放到 `GET /api/templates/{id}/status` 返回的 `detail` 路径下，并确保本地已构建 `qdock/qemu-runner:latest`。
+6. **系统级实例停留在 `Starting` 或超时变为 `Error`**
+   - 切换至「桌面」标签查看 `noVNC` 引导画面与串口日志。就绪探测以检测到 `SSH-` Banner 为准，请确认基础镜像已启用 `sshd`；纯软件 TCG 引导桌面通常需 1–3 分钟，硬件较慢时可调大 `QDock:SystemStartupTimeoutSeconds`。
+7. **在线快照/回滚返回 `422`**
+   - RISC-V64 等使用可写 `pflash`（`RISCV_VIRT_VARS.fd`）的架构在 QEMU 中可能不支持在线 `savevm` / `loadvm`；请先停止实例，点击「重置差分盘」（`POST /api/instances/{id}/reset`）恢复干净初始态。
+8. **数据库缺列或 `dotnet build` 文件被占用**
+   - 当前使用 `EnsureCreated` 建库（无 EF Core 迁移）；从早期版本升级若缺少列，请备份后删除 `DATA_ROOT/db/qdock.db`（及 `-wal` / `-shm`）重建。
+   - 若编译提示 `QDock.Api.exe` 被占用，请先停止运行中的后端进程或使用 `-c Release` 验证。
+
+---
+
+## 实现说明与已知限制
+
+- **Docker 客户端采用 `Docker.DotNet.Enhanced` 4.6.0**：修复了上游 `Docker.DotNet` 3.125.15 在 Windows Docker Desktop npipe 下 exec hijack 握手丢失导致终端无法输入的问题（API 兼容 `net10.0`）。
+- **多人同时连接与页面刷新行为**：
+  - `ActiveSessionTracker` 按活跃连接数引用计数，多人同时连着同一实例时不会误触发空闲回收。
+  - 每次连接 `/ws/tty/{id}` 会创建独立的 Docker `exec` 或 SSH `ShellStream`（各自命令行独立，但共享容器文件系统）；`/ws/vnc/{id}` 以 `{ shared: true }` 共享同一桌面画面与键鼠输入。
+  - 刷新页面不会中断后台打包任务或虚拟机启动，重新进入后列表与状态自动同步，但需手动重新点击任务/实例（构建任务会加载历史日志，交互终端为新建 Shell，串口日志仅实时推送无历史回放）。
+- **无内置账号与权限隔离**：适合个人本机或可信小团队内网使用，不支持多租户资源隔离。
+- **重置差分盘与状态机**：`Stopped` 实例重置差分盘后可直接重启；`Error` 实例重置后清理 `LastError` 与快照记录但保持 `Error` 状态（如需重新运行请销毁后重建）。
+- **noVNC 1.7.0 兼容性**：该版本默认 `wsProtocols` 为空数组，可直接对接 `/ws/vnc`；由于其使用了顶层 `await`，`web/vite.config.ts` 已将目标设为 `es2022`。
+- **销毁保留产物**：销毁实例仅移除容器与系统级差分盘，不会删除 `DATA_ROOT/artifacts/` 下已产出的文件。
 
 ---
 
 ## 开发约定
 
-- 后端遵循 4 层结构（`QDock.Api` / `QDock.Core` / `QDock.Runtime` / `QDock.Worker`），跨平台路径统一使用 `Path.Combine`，避免硬编码分隔符。
-- 每次改动后请执行 `dotnet build QDock.slnx` 与 `cd web && npm run build`，确保零错误。
-- 详细设计文档与分步任务清单见本地 `docs/`（未纳入版本库）。
+- 后端遵循 4 层结构，跨平台路径统一使用 `Path.Combine`。
+- 修改代码后请运行 `dotnet build QDock.slnx` 与 `cd web && npm run build`，确保零错误。

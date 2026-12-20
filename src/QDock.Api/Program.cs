@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Docker.DotNet;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Options;
 using QDock.Api.Endpoints;
 using QDock.Api.Hubs;
@@ -114,12 +115,48 @@ using (var scope = app.Services.CreateScope())
 app.Logger.LogInformation("QDock initialized with DataRoot: {DataRoot}, Database: {DatabasePath}, Logs: {LogsDir}",
     qdockOptions.DataRoot, qdockOptions.DatabasePath, qdockOptions.LogsDir);
 
+var webRootPath = app.Environment.WebRootPath ?? Path.Combine(app.Environment.ContentRootPath, "wwwroot");
+var indexHtmlPath = Path.Combine(webRootPath, "index.html");
+var hasFrontendBundle = File.Exists(indexHtmlPath);
+
 app.UseSerilogRequestLogging();
 app.UseWebSockets(new WebSocketOptions
 {
     KeepAliveInterval = TimeSpan.FromSeconds(30)
 });
 app.UseMiddleware<LocalSecurityMiddleware>();
+
+if (hasFrontendBundle)
+{
+    var staticFileProvider = new PhysicalFileProvider(webRootPath);
+    app.Lifetime.ApplicationStopped.Register(staticFileProvider.Dispose);
+    app.UseDefaultFiles(new DefaultFilesOptions
+    {
+        FileProvider = staticFileProvider
+    });
+    app.UseStaticFiles(new StaticFileOptions
+    {
+        FileProvider = staticFileProvider,
+        OnPrepareResponse = ctx =>
+        {
+            if (ctx.File.Name.Equals("index.html", StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Context.Response.Headers.CacheControl = "no-cache";
+            }
+            else if (ctx.Context.Request.Path.StartsWithSegments("/assets"))
+            {
+                ctx.Context.Response.Headers.CacheControl = "public, max-age=31536000, immutable";
+            }
+        }
+    });
+    app.Logger.LogInformation("Serving frontend bundle from {WebRootPath} (single-service mode).", webRootPath);
+}
+else
+{
+    app.Logger.LogInformation(
+        "No frontend bundle found at {IndexHtmlPath}; running in API-only mode.",
+        indexHtmlPath);
+}
 
 app.MapGet("/api/health", async (IDockerClient dockerClient, IOptions<QDockOptions> options, CancellationToken ct) =>
 {
@@ -169,5 +206,39 @@ app.MapArtifactEndpoints();
 app.MapTtyWebSocket();
 app.MapVncWebSocket();
 app.MapHub<WorkspaceHub>("/hubs/workspace");
+
+if (hasFrontendBundle)
+{
+    app.MapFallback(async context =>
+    {
+        var path = context.Request.Path;
+        if (path.StartsWithSegments("/api") ||
+            path.StartsWithSegments("/ws") ||
+            path.StartsWithSegments("/hubs"))
+        {
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+            await context.Response.WriteAsJsonAsync(new { error = "Not found." });
+            return;
+        }
+
+        if (!HttpMethods.IsGet(context.Request.Method) &&
+            !HttpMethods.IsHead(context.Request.Method))
+        {
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+
+        // 缺失的带扩展名静态资源（如 /assets/missing.js）返回 404，避免误回退为 index.html 导致 MIME 错误。
+        if (Path.HasExtension(path.Value))
+        {
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+
+        context.Response.ContentType = "text/html; charset=utf-8";
+        context.Response.Headers.CacheControl = "no-cache";
+        await context.Response.SendFileAsync(indexHtmlPath, context.RequestAborted);
+    });
+}
 
 app.Run();

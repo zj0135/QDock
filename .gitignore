@@ -15,6 +15,7 @@ obj/
 node_modules/
 web/dist/
 dist/
+src/QDock.Api/wwwroot/
 
 # ===== IDE / OS =====
 .idea/

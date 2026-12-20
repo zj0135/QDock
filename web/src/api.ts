@@ -52,6 +52,31 @@ export function getSessionToken(): string | null {
   return cachedToken
 }
 
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+export function setSessionToken(token: string): void {
+  const trimmed = token.trim()
+  if (!trimmed) {
+    clearSessionToken()
+    return
+  }
+  sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed)
+  cachedToken = trimmed
+}
+
+export function clearSessionToken(): void {
+  sessionStorage.removeItem(TOKEN_STORAGE_KEY)
+  cachedToken = null
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers)
   if (!headers.has('Content-Type')) {
@@ -72,7 +97,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore non-json error body
     }
-    throw new Error(message)
+    throw new ApiError(res.status, message)
   }
 
   if (res.status === 204) {
