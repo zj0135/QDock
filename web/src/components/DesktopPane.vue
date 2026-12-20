@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import RFB from '@novnc/novnc'
-import { buildVncWsUrl } from '../api'
-import { statusLabel, type InstanceItem } from '../types'
+import { api, buildVncWsUrl } from '../api'
+import { statusLabel, type InstanceItem, type InstanceSnapshotItem, type ToastKind } from '../types'
 
 type DesktopConnState = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error'
+type ActiveSnapshotPanel = 'none' | 'create' | 'list' | 'reset'
+
+const SNAPSHOT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const MAX_SNAPSHOT_DESC_LENGTH = 500
 
 const props = withDefaults(
   defineProps<{
@@ -18,6 +22,11 @@ const props = withDefaults(
     visible: true
   }
 )
+
+const emit = defineEmits<{
+  'instance-updated': [instance: InstanceItem]
+  notify: [kind: ToastKind, title: string, detail?: string]
+}>()
 
 const MAX_AUTO_RETRIES = 60
 const INITIAL_RETRY_DELAY_MS = 1500
@@ -42,6 +51,22 @@ const isFullscreen = ref<boolean>(false)
 const serialOpen = ref<boolean>(props.instance.status === 2)
 const serialAutoScroll = ref<boolean>(true)
 
+const snapshots = ref<InstanceSnapshotItem[]>([])
+const loadingSnapshots = ref<boolean>(false)
+const snapshotsError = ref<string | null>(null)
+const activePanel = ref<ActiveSnapshotPanel>('none')
+const snapshotNameInput = ref<string>('')
+const snapshotDescInput = ref<string>('')
+const createSnapshotError = ref<string | null>(null)
+const creatingSnapshot = ref<boolean>(false)
+const rollbackTargetName = ref<string | null>(null)
+const rollingBackName = ref<string | null>(null)
+const rollbackError = ref<string | null>(null)
+const resettingOverlay = ref<boolean>(false)
+const resetError = ref<string | null>(null)
+
+let snapshotLoadSeq = 0
+let snapshotOpEpoch = 0
 let rfb: RFB | null = null
 let rfbEpoch = 0
 let retryTimer: number | null = null
@@ -60,9 +85,40 @@ let activeListeners: {
 
 const isStarting = computed(() => props.instance.status === 2)
 const isRunning = computed(() => props.instance.status === 3)
+const isStopped = computed(() => props.instance.status === 5)
 const isError = computed(() => props.instance.status === 7)
 const canConnectStatus = computed(() => isStarting.value || isRunning.value)
 const canInteract = computed(() => isRunning.value && connState.value === 'connected')
+const isSnapshotBusy = computed(
+  () => creatingSnapshot.value || rollingBackName.value !== null || resettingOverlay.value
+)
+const canCreateSnapshot = computed(() => isRunning.value && !isSnapshotBusy.value)
+const canResetOverlay = computed(() => (isStopped.value || isError.value) && !isSnapshotBusy.value)
+const isSnapshotNameValid = computed(() => SNAPSHOT_NAME_RE.test(snapshotNameInput.value))
+const canSubmitSnapshot = computed(
+  () =>
+    canCreateSnapshot.value &&
+    isSnapshotNameValid.value &&
+    snapshotDescInput.value.trim().length <= MAX_SNAPSHOT_DESC_LENGTH
+)
+const resetButtonTitle = computed(() => {
+  if (resettingOverlay.value) return '正在重置差分盘...'
+  if (isSnapshotBusy.value) return '正在执行快照或回滚操作，请稍候'
+  if (!isStopped.value && !isError.value) return '请先停止实例后再重置差分盘'
+  return '删除当前差分盘并重新派生干净系统盘'
+})
+const createSnapshotTitle = computed(() => {
+  if (creatingSnapshot.value) return '正在创建快照...'
+  if (isSnapshotBusy.value) return '正在执行其他快照/重置操作'
+  if (!isRunning.value) return '仅 Running 状态的实例支持创建快照'
+  return '通过 QMP 在线保存当前虚拟机快照'
+})
+const activeBusyNotice = computed(() => {
+  if (creatingSnapshot.value) return '正在创建在线快照，请勿关闭页面或操作虚拟机...'
+  if (rollingBackName.value) return `正在回滚至快照 "${rollingBackName.value}"，请稍候...`
+  if (resettingOverlay.value) return '正在销毁旧差分盘并重新派生干净差分盘...'
+  return null
+})
 
 const renderedSerialLines = computed(() => {
   if (props.serialLines.length <= MAX_RENDERED_SERIAL_LINES) {
@@ -429,9 +485,228 @@ function serialLineClass(line: string): string {
   return 'text-slate-300'
 }
 
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+function formatSnapshotTime(value: string): string {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return date.toLocaleString('zh-CN', { hour12: false })
+}
+
+function resetSnapshotUiState(clearList = false) {
+  activePanel.value = 'none'
+  snapshotNameInput.value = ''
+  snapshotDescInput.value = ''
+  createSnapshotError.value = null
+  rollbackTargetName.value = null
+  rollbackError.value = null
+  resetError.value = null
+  creatingSnapshot.value = false
+  rollingBackName.value = null
+  resettingOverlay.value = false
+  if (clearList) {
+    snapshots.value = []
+    snapshotsError.value = null
+    loadingSnapshots.value = false
+  }
+}
+
+async function loadSnapshots(instanceId = props.instance.id) {
+  const seq = ++snapshotLoadSeq
+  loadingSnapshots.value = true
+  snapshotsError.value = null
+  try {
+    const list = await api.getSnapshots(instanceId)
+    if (unmounted || seq !== snapshotLoadSeq || props.instance.id !== instanceId) {
+      return
+    }
+    snapshots.value = list
+  } catch (err) {
+    if (unmounted || seq !== snapshotLoadSeq || props.instance.id !== instanceId) {
+      return
+    }
+    snapshotsError.value = errorText(err)
+  } finally {
+    if (!unmounted && seq === snapshotLoadSeq) {
+      loadingSnapshots.value = false
+    }
+  }
+}
+
+function openCreateSnapshotPanel() {
+  if (!canCreateSnapshot.value) return
+  if (activePanel.value === 'create') {
+    activePanel.value = 'none'
+    return
+  }
+  createSnapshotError.value = null
+  rollbackTargetName.value = null
+  rollbackError.value = null
+  resetError.value = null
+  activePanel.value = 'create'
+}
+
+function toggleSnapshotsPanel() {
+  if (activePanel.value === 'list') {
+    if (!isSnapshotBusy.value) {
+      activePanel.value = 'none'
+      rollbackTargetName.value = null
+    }
+    return
+  }
+  createSnapshotError.value = null
+  rollbackTargetName.value = null
+  rollbackError.value = null
+  resetError.value = null
+  activePanel.value = 'list'
+  void loadSnapshots(props.instance.id)
+}
+
+function openResetPanel() {
+  if (!canResetOverlay.value) return
+  if (activePanel.value === 'reset') {
+    activePanel.value = 'none'
+    return
+  }
+  createSnapshotError.value = null
+  rollbackTargetName.value = null
+  rollbackError.value = null
+  resetError.value = null
+  activePanel.value = 'reset'
+  void loadSnapshots(props.instance.id)
+}
+
+function closeActivePanel() {
+  if (isSnapshotBusy.value) return
+  activePanel.value = 'none'
+  rollbackTargetName.value = null
+  createSnapshotError.value = null
+  rollbackError.value = null
+  resetError.value = null
+}
+
+function handleDocumentKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && activePanel.value !== 'none' && !isSnapshotBusy.value) {
+    closeActivePanel()
+  }
+}
+
+async function handleCreateSnapshot() {
+  if (!canSubmitSnapshot.value) return
+  const instanceId = props.instance.id
+  const snapshotName = snapshotNameInput.value
+  const description = snapshotDescInput.value.trim() || undefined
+  const epoch = snapshotOpEpoch
+
+  creatingSnapshot.value = true
+  createSnapshotError.value = null
+  try {
+    await api.createSnapshot(instanceId, { snapshotName, description })
+    if (unmounted || epoch !== snapshotOpEpoch || props.instance.id !== instanceId) {
+      return
+    }
+    snapshotNameInput.value = ''
+    snapshotDescInput.value = ''
+    activePanel.value = 'list'
+    emit('notify', 'success', `快照已创建：${snapshotName}`, `实例 ${props.instance.name}`)
+    await loadSnapshots(instanceId)
+  } catch (err) {
+    if (unmounted || epoch !== snapshotOpEpoch || props.instance.id !== instanceId) {
+      return
+    }
+    const message = errorText(err)
+    createSnapshotError.value = message
+    emit('notify', 'error', `创建快照失败：${snapshotName}`, message)
+  } finally {
+    if (!unmounted && epoch === snapshotOpEpoch) {
+      creatingSnapshot.value = false
+    }
+  }
+}
+
+async function handleConfirmRollback(name: string) {
+  if (!isRunning.value || isSnapshotBusy.value) return
+  const instanceId = props.instance.id
+  const epoch = snapshotOpEpoch
+
+  rollingBackName.value = name
+  rollbackError.value = null
+  try {
+    const res = await api.rollbackSnapshot(instanceId, name)
+    if (unmounted || epoch !== snapshotOpEpoch || props.instance.id !== instanceId) {
+      return
+    }
+    rollbackTargetName.value = null
+    emit('instance-updated', res.instance)
+    emit(
+      'notify',
+      res.paused ? 'warning' : 'success',
+      res.paused ? `快照已回滚（虚拟机当前暂停）：${name}` : `已回滚至快照：${name}`,
+      res.message
+    )
+    if (props.visible) {
+      focusDesktop()
+    }
+  } catch (err) {
+    if (unmounted || epoch !== snapshotOpEpoch || props.instance.id !== instanceId) {
+      return
+    }
+    const message = errorText(err)
+    rollbackError.value = message
+    emit('notify', 'error', `回滚快照失败：${name}`, message)
+  } finally {
+    if (!unmounted && epoch === snapshotOpEpoch) {
+      rollingBackName.value = null
+    }
+  }
+}
+
+async function handleConfirmResetOverlay() {
+  if (!canResetOverlay.value) return
+  const instanceId = props.instance.id
+  const epoch = snapshotOpEpoch
+
+  resettingOverlay.value = true
+  resetError.value = null
+  try {
+    const res = await api.resetInstance(instanceId)
+    if (unmounted || epoch !== snapshotOpEpoch || props.instance.id !== instanceId) {
+      return
+    }
+    snapshots.value = []
+    snapshotsError.value = null
+    activePanel.value = 'none'
+    emit('instance-updated', res.instance)
+    emit(
+      'notify',
+      res.canRestart ? 'success' : 'warning',
+      `已重置差分盘：${props.instance.name}`,
+      res.message
+    )
+  } catch (err) {
+    if (unmounted || epoch !== snapshotOpEpoch || props.instance.id !== instanceId) {
+      return
+    }
+    const message = errorText(err)
+    resetError.value = message
+    emit('notify', 'error', `重置差分盘失败：${props.instance.name}`, message)
+  } finally {
+    if (!unmounted && epoch === snapshotOpEpoch) {
+      resettingOverlay.value = false
+    }
+  }
+}
+
 watch(
   () => props.instance.id,
   (newId) => {
+    snapshotOpEpoch += 1
+    snapshotLoadSeq += 1
+    resetSnapshotUiState(true)
+    void loadSnapshots(newId)
+
     clearRetryTimer()
     retryAttempt.value = 0
     connError.value = null
@@ -451,6 +726,18 @@ watch(
 watch(
   () => props.instance.status,
   (newStatus, oldStatus) => {
+    if (newStatus !== 3 && !isSnapshotBusy.value) {
+      if (activePanel.value === 'create') {
+        activePanel.value = 'none'
+        createSnapshotError.value = null
+      }
+      rollbackTargetName.value = null
+    }
+    if (newStatus !== 5 && newStatus !== 7 && !isSnapshotBusy.value && activePanel.value === 'reset') {
+      activePanel.value = 'none'
+      resetError.value = null
+    }
+
     if (newStatus === 3) {
       // 切到 Running：停止 Starting 阶段的自动重试，解锁交互，并自动折叠串口日志。
       clearRetryTimer()
@@ -516,6 +803,7 @@ watch(
 onMounted(() => {
   unmounted = false
   document.addEventListener('fullscreenchange', syncFullscreenState)
+  document.addEventListener('keydown', handleDocumentKeydown)
 
   if (viewportRef.value) {
     resizeObserver = new ResizeObserver(() => {
@@ -534,13 +822,18 @@ onMounted(() => {
   if (serialOpen.value && props.serialLines.length > 0) {
     void nextTick(scrollSerialToBottom)
   }
+
+  void loadSnapshots(props.instance.id)
 })
 
 onBeforeUnmount(() => {
   unmounted = true
+  snapshotOpEpoch += 1
+  snapshotLoadSeq += 1
   clearRetryTimer()
   clearResizeTimer()
   document.removeEventListener('fullscreenchange', syncFullscreenState)
+  document.removeEventListener('keydown', handleDocumentKeydown)
   if (desktopRootRef.value && document.fullscreenElement === desktopRootRef.value) {
     void document.exitFullscreen().catch(() => {})
   }
@@ -577,7 +870,49 @@ onBeforeUnmount(() => {
         </span>
       </div>
 
-      <div class="flex items-center gap-1.5 text-[11px]">
+      <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+        <button
+          type="button"
+          class="rounded border px-2 py-0.5 transition disabled:cursor-not-allowed disabled:opacity-45"
+          :class="
+            activePanel === 'create'
+              ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+              : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
+          "
+          :disabled="!canCreateSnapshot"
+          :title="createSnapshotTitle"
+          @click="openCreateSnapshotPanel"
+        >
+          {{ creatingSnapshot ? '创建中...' : '创建快照' }}
+        </button>
+        <button
+          type="button"
+          class="rounded border px-2 py-0.5 transition"
+          :class="
+            activePanel === 'list'
+              ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+              : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
+          "
+          title="查看快照列表并回滚"
+          @click="toggleSnapshotsPanel"
+        >
+          快照 ({{ snapshots.length }})
+        </button>
+        <button
+          type="button"
+          class="rounded border px-2 py-0.5 transition disabled:cursor-not-allowed disabled:opacity-45"
+          :class="
+            activePanel === 'reset'
+              ? 'border-rose-500/45 bg-rose-500/20 text-rose-200'
+              : 'border-rose-500/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20'
+          "
+          :disabled="!canResetOverlay"
+          :title="resetButtonTitle"
+          @click="openResetPanel"
+        >
+          {{ resettingOverlay ? '重置中...' : '重置差分盘' }}
+        </button>
+        <span class="mx-0.5 h-3.5 w-px bg-slate-700/80" />
         <button
           type="button"
           class="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-slate-200 transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-45"
@@ -613,6 +948,252 @@ onBeforeUnmount(() => {
           @click="toggleFullscreen"
         >
           {{ isFullscreen ? '退出全屏' : '全屏' }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Snapshot / Rollback / Reset In-Progress Banner -->
+    <div
+      v-if="activeBusyNotice"
+      class="flex shrink-0 items-center gap-2 border-b border-sky-500/30 bg-sky-950/40 px-3 py-1.5 text-[11px] text-sky-200"
+    >
+      <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400 animate-pulse" />
+      <span>{{ activeBusyNotice }}</span>
+    </div>
+
+    <!-- Create Snapshot Panel -->
+    <div
+      v-if="activePanel === 'create'"
+      class="shrink-0 border-b border-slate-800 bg-slate-900/95 px-3 py-2.5 text-xs"
+    >
+      <div class="mb-2 flex items-center justify-between gap-2">
+        <span class="font-medium text-slate-200">创建在线快照（QMP savevm）</span>
+        <button
+          type="button"
+          class="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700 disabled:opacity-45"
+          :disabled="isSnapshotBusy"
+          @click="closeActivePanel"
+        >
+          关闭
+        </button>
+      </div>
+      <form class="flex flex-col gap-2 sm:flex-row sm:items-start" @submit.prevent="handleCreateSnapshot">
+        <div class="min-w-0 flex-1">
+          <input
+            v-model="snapshotNameInput"
+            type="text"
+            maxlength="64"
+            placeholder="快照名称（如 clean-v1）"
+            class="w-full rounded border bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-100 placeholder-slate-500 focus:outline-none"
+            :class="
+              snapshotNameInput.length > 0 && !isSnapshotNameValid
+                ? 'border-rose-500/60 focus:border-rose-500'
+                : 'border-slate-700 focus:border-sky-500'
+            "
+            :disabled="isSnapshotBusy"
+          />
+          <p
+            class="mt-1 text-[10px]"
+            :class="snapshotNameInput.length > 0 && !isSnapshotNameValid ? 'text-rose-300' : 'text-slate-400'"
+          >
+            1–64 位 ASCII 字符（字母、数字、点、下划线、连字符），须以字母或数字开头
+          </p>
+        </div>
+        <div class="min-w-0 flex-1">
+          <input
+            v-model="snapshotDescInput"
+            type="text"
+            :maxlength="MAX_SNAPSHOT_DESC_LENGTH"
+            placeholder="备注描述（可选，最多 500 字）"
+            class="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+            :disabled="isSnapshotBusy"
+          />
+        </div>
+        <div class="flex shrink-0 items-center gap-1.5">
+          <button
+            type="submit"
+            class="rounded border border-sky-500/40 bg-sky-600 px-3 py-1 text-xs font-medium text-white transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-45"
+            :disabled="!canSubmitSnapshot"
+          >
+            {{ creatingSnapshot ? '创建中...' : '确认创建' }}
+          </button>
+          <button
+            type="button"
+            class="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700 disabled:opacity-45"
+            :disabled="isSnapshotBusy"
+            @click="closeActivePanel"
+          >
+            取消
+          </button>
+        </div>
+      </form>
+      <div
+        v-if="createSnapshotError"
+        class="mt-2 rounded border border-rose-500/35 bg-rose-950/50 px-2.5 py-1.5 text-[11px] leading-relaxed text-rose-200 break-words"
+      >
+        {{ createSnapshotError }}
+      </div>
+    </div>
+
+    <!-- Snapshots List & Rollback Panel -->
+    <div
+      v-else-if="activePanel === 'list'"
+      class="shrink-0 border-b border-slate-800 bg-slate-900/95 px-3 py-2.5 text-xs"
+    >
+      <div class="mb-2 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span class="font-medium text-slate-200">实例快照列表 ({{ snapshots.length }})</span>
+          <span v-if="!isRunning" class="text-[10px] text-amber-300">
+            仅 Running 状态可执行回滚
+          </span>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            class="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700 disabled:opacity-45"
+            :disabled="loadingSnapshots || isSnapshotBusy"
+            @click="loadSnapshots(instance.id)"
+          >
+            {{ loadingSnapshots ? '刷新中...' : '刷新' }}
+          </button>
+          <button
+            type="button"
+            class="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700 disabled:opacity-45"
+            :disabled="isSnapshotBusy"
+            @click="closeActivePanel"
+          >
+            关闭
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="snapshotsError"
+        class="mb-2 rounded border border-rose-500/35 bg-rose-950/50 px-2.5 py-1.5 text-[11px] text-rose-200 break-words"
+      >
+        {{ snapshotsError }}
+      </div>
+      <div
+        v-if="rollbackError"
+        class="mb-2 rounded border border-rose-500/35 bg-rose-950/50 px-2.5 py-1.5 text-[11px] text-rose-200 break-words"
+      >
+        {{ rollbackError }}
+      </div>
+
+      <div
+        v-if="loadingSnapshots && snapshots.length === 0"
+        class="rounded border border-slate-800 bg-slate-950/60 px-3 py-3 text-center text-[11px] text-slate-400"
+      >
+        正在加载快照列表...
+      </div>
+      <div
+        v-else-if="snapshots.length === 0"
+        class="rounded border border-dashed border-slate-800 bg-slate-950/50 px-3 py-3 text-center text-[11px] text-slate-500"
+      >
+        暂无快照记录，实例运行中可点击工具栏“创建快照”保存当前状态。
+      </div>
+      <div v-else class="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+        <div
+          v-for="snap in snapshots"
+          :key="snap.id"
+          class="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 px-2.5 py-2"
+        >
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-mono text-xs font-medium text-slate-100">{{ snap.snapshotName }}</span>
+              <span class="font-mono text-[10px] text-slate-500">{{ formatSnapshotTime(snap.createdAt) }}</span>
+            </div>
+            <div v-if="snap.description" class="mt-0.5 break-words text-[11px] text-slate-400">
+              {{ snap.description }}
+            </div>
+          </div>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <template v-if="rollbackTargetName === snap.snapshotName">
+              <span class="text-[10px] text-amber-300">将丢失当前未保存状态，确认？</span>
+              <button
+                type="button"
+                class="rounded border border-amber-500/45 bg-amber-600/80 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-45"
+                :disabled="!isRunning || isSnapshotBusy"
+                @click="handleConfirmRollback(snap.snapshotName)"
+              >
+                {{ rollingBackName === snap.snapshotName ? '回滚中...' : '确认回滚' }}
+              </button>
+              <button
+                type="button"
+                class="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-700 disabled:opacity-45"
+                :disabled="isSnapshotBusy"
+                @click="rollbackTargetName = null"
+              >
+                取消
+              </button>
+            </template>
+            <button
+              v-else
+              type="button"
+              class="rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-200 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+              :disabled="!isRunning || isSnapshotBusy"
+              :title="isRunning ? `回滚至快照 ${snap.snapshotName}` : '仅 Running 状态可执行回滚'"
+              @click="
+                rollbackError = null;
+                rollbackTargetName = snap.snapshotName
+              "
+            >
+              回滚
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Reset Overlay Confirmation Panel -->
+    <div
+      v-else-if="activePanel === 'reset'"
+      class="shrink-0 border-b border-rose-500/30 bg-rose-950/35 px-3 py-2.5 text-xs"
+    >
+      <div class="mb-1.5 flex items-center justify-between gap-2">
+        <span class="font-medium text-rose-200">确认一键重置差分盘</span>
+        <button
+          type="button"
+          class="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700 disabled:opacity-45"
+          :disabled="isSnapshotBusy"
+          @click="closeActivePanel"
+        >
+          关闭
+        </button>
+      </div>
+      <p class="mb-2 text-[11px] leading-relaxed text-slate-200">
+        此操作将删除当前差分盘并重新基于只读基础盘派生干净系统盘，清空虚拟机内的所有系统盘改动，同时删除该实例所有已记录的历史快照（当前共
+        <span class="font-mono font-semibold text-rose-200">{{ snapshots.length }}</span>
+        条）。基础盘目录与产物目录不会被删除或修改。
+      </p>
+      <p
+        v-if="isError"
+        class="mb-2 rounded border border-amber-500/30 bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-200"
+      >
+        当前实例处于 Error 状态，重置后状态将保持 Error（状态机仅允许 Error → Destroyed，不可直接重启），如需重新运行请销毁后新建实例。
+      </p>
+      <div
+        v-if="resetError"
+        class="mb-2 rounded border border-rose-500/40 bg-rose-950/60 px-2.5 py-1.5 text-[11px] text-rose-200 break-words"
+      >
+        {{ resetError }}
+      </div>
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          class="rounded border border-rose-500/50 bg-rose-600 px-3 py-1 text-xs font-medium text-white transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-45"
+          :disabled="!canResetOverlay"
+          @click="handleConfirmResetOverlay"
+        >
+          {{ resettingOverlay ? '重置中...' : '确认重置' }}
+        </button>
+        <button
+          type="button"
+          class="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-45"
+          :disabled="isSnapshotBusy"
+          @click="closeActivePanel"
+        >
+          取消
         </button>
       </div>
     </div>

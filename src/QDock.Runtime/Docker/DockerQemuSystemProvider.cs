@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Docker.DotNet;
 using Docker.DotNet.Models;
 using Microsoft.Extensions.Logging;
@@ -11,15 +13,26 @@ using QDock.Core.Runtime;
 namespace QDock.Runtime.Docker;
 
 /// <summary>
-/// 系统级 QEMU 桌面轨道：以 linux/amd64 的 qdock/qemu-runner 容器运行异构 QEMU 虚拟机（非特权、无 binfmt/KVM 依赖），
-/// 动态映射 127.0.0.1 回环端口（5900 VNC / 22 SSH 转发 / 4444 QMP），并通过 QMP 与 Docker 完成优雅关机与清理。
+/// 快照/回滚操作失败异常；IsUnsupported 为 true 时表示底层架构/固件（如 UEFI pflash）不支持在线快照。
 /// </summary>
-public sealed class DockerQemuSystemProvider(
+public sealed class SnapshotOperationException(
+    string message,
+    bool isUnsupported = false,
+    Exception? innerException = null) : InvalidOperationException(message, innerException)
+{
+    public bool IsUnsupported { get; } = isUnsupported;
+}
+
+/// <summary>
+/// 系统级 QEMU 桌面轨道：以 linux/amd64 的 qdock/qemu-runner 容器运行异构 QEMU 虚拟机（非特权、无 binfmt/KVM 依赖），
+/// 动态映射 127.0.0.1 回环端口（5900 VNC / 22 SSH 转发 / 4444 QMP），并通过 QMP 与 Docker 完成优雅关机、在线快照与清理。
+/// </summary>
+public sealed partial class DockerQemuSystemProvider(
     IDockerClient dockerClient,
     Qcow2DiskService diskService,
     QmpClient qmpClient,
     IOptions<QDockOptions> options,
-    ILogger<DockerQemuSystemProvider> logger) : IRuntimeProvider
+    ILogger<DockerQemuSystemProvider> logger) : ISnapshotCapableProvider
 {
     private const string QemuRunnerPlatform = "linux/amd64";
     private const string ContainerVncPort = "5900/tcp";
@@ -27,9 +40,40 @@ public sealed class DockerQemuSystemProvider(
     private const string ContainerQmpPort = "4444/tcp";
     private const int GracefulShutdownTimeoutSeconds = 30;
     private const int DockerStopWaitBeforeKillSeconds = 10;
+    private static readonly TimeSpan SnapshotCommandTimeout = TimeSpan.FromSeconds(120);
 
     private static readonly HashSet<string> SupportedArchitectures =
         new(StringComparer.Ordinal) { "arm64", "riscv64", "mips64le", "loong64" };
+
+    private static readonly HashSet<string> UnhealthyVmStatuses =
+        new(StringComparer.OrdinalIgnoreCase) { "shutdown", "internal-error", "io-error", "guest-panicked" };
+
+    private static readonly string[] UnsupportedSnapshotHints =
+    [
+        "pflash",
+        "does not support snapshots",
+        "no block device can accept snapshots",
+        "is not writable",
+        "not supported"
+    ];
+
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", RegexOptions.CultureInvariant)]
+    private static partial Regex SnapshotNameRegex();
+
+    public static bool IsValidSnapshotName(string? snapshotName) =>
+        !string.IsNullOrEmpty(snapshotName) && SnapshotNameRegex().IsMatch(snapshotName);
+
+    public static string ValidateSnapshotName(string? snapshotName)
+    {
+        if (!IsValidSnapshotName(snapshotName))
+        {
+            throw new ArgumentException(
+                "Invalid snapshot name. Must be 1-64 ASCII characters matching [A-Za-z0-9._-] and start with a letter or digit.",
+                nameof(snapshotName));
+        }
+
+        return snapshotName!;
+    }
 
     private readonly QDockOptions _options = options.Value;
     private readonly ConcurrentDictionary<string, string> _overlayPathsByContainerId = new(StringComparer.Ordinal);
@@ -398,6 +442,141 @@ public sealed class DockerQemuSystemProvider(
         {
             await diskService.DeleteOverlayAsync(overlayHostPath);
         }
+    }
+
+    public async Task CreateSnapshotAsync(RuntimeEndpoint endpoint, string snapshotName, CancellationToken ct = default)
+    {
+        var validatedName = ValidateSnapshotName(snapshotName);
+        var qmpPort = RequireQmpPort(endpoint);
+
+        var (status, _) = await QueryVmStatusAsync(qmpPort, ct);
+        if (status is not null && UnhealthyVmStatuses.Contains(status))
+        {
+            throw new SnapshotOperationException(
+                $"无法创建快照 '{validatedName}'：当前 QEMU 虚拟机处于异常或关机状态（{status}）。");
+        }
+
+        try
+        {
+            await qmpClient.HumanMonitorCommandAsync(qmpPort, $"savevm {validatedName}", SnapshotCommandTimeout, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw WrapSnapshotFailure("创建", validatedName, ex);
+        }
+
+        logger.LogInformation(
+            "Created QMP snapshot '{SnapshotName}' for container {ContainerId} via 127.0.0.1:{QmpPort}.",
+            validatedName, endpoint.ContainerId, qmpPort);
+    }
+
+    public Task RollbackSnapshotAsync(RuntimeEndpoint endpoint, string snapshotName, CancellationToken ct = default)
+        => RollbackSnapshotWithStatusAsync(endpoint, snapshotName, ct);
+
+    /// <summary>
+    /// 回滚至指定快照并返回回滚后的 QEMU 运行状态（status 字段与 running 标志）。
+    /// </summary>
+    public async Task<(string? VmStatus, bool Running)> RollbackSnapshotWithStatusAsync(
+        RuntimeEndpoint endpoint,
+        string snapshotName,
+        CancellationToken ct = default)
+    {
+        var validatedName = ValidateSnapshotName(snapshotName);
+        var qmpPort = RequireQmpPort(endpoint);
+
+        try
+        {
+            await qmpClient.HumanMonitorCommandAsync(qmpPort, $"loadvm {validatedName}", SnapshotCommandTimeout, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw WrapSnapshotFailure("回滚", validatedName, ex);
+        }
+
+        var (vmStatus, running) = await QueryVmStatusAsync(qmpPort, ct);
+        if (vmStatus is not null && UnhealthyVmStatuses.Contains(vmStatus))
+        {
+            throw new SnapshotOperationException(
+                $"已执行快照回滚 '{validatedName}'，但虚拟机处于异常或关机状态（{vmStatus}）。");
+        }
+
+        if (!running)
+        {
+            logger.LogWarning(
+                "QMP snapshot '{SnapshotName}' restored for container {ContainerId}, but VM is currently not running (status={VmStatus}).",
+                validatedName, endpoint.ContainerId, vmStatus ?? "unknown");
+        }
+        else
+        {
+            logger.LogInformation(
+                "Rolled back QMP snapshot '{SnapshotName}' for container {ContainerId} via 127.0.0.1:{QmpPort} (status={VmStatus}).",
+                validatedName, endpoint.ContainerId, qmpPort, vmStatus ?? "running");
+        }
+
+        return (vmStatus, running);
+    }
+
+    private static int RequireQmpPort(RuntimeEndpoint endpoint)
+    {
+        if (endpoint.QmpHostPort is > 0 and <= 65535 and var qmpPort)
+        {
+            return qmpPort;
+        }
+
+        throw new InvalidOperationException(
+            $"Container '{endpoint.ContainerId}' does not have a valid QMP host port for snapshot operations.");
+    }
+
+    private async Task<(string? Status, bool Running)> QueryVmStatusAsync(int qmpPort, CancellationToken ct)
+    {
+        var statusElement = await qmpClient.QueryStatusAsync(qmpPort, ct);
+        string? status = null;
+        var running = true;
+
+        if (statusElement.ValueKind == JsonValueKind.Object)
+        {
+            if (statusElement.TryGetProperty("status", out var statusProp) && statusProp.ValueKind == JsonValueKind.String)
+            {
+                status = statusProp.GetString();
+            }
+
+            if (statusElement.TryGetProperty("running", out var runningProp) &&
+                runningProp.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                running = runningProp.GetBoolean();
+            }
+        }
+
+        return (status, running);
+    }
+
+    private static SnapshotOperationException WrapSnapshotFailure(
+        string action,
+        string snapshotName,
+        InvalidOperationException ex)
+    {
+        var lower = ex.Message.ToLowerInvariant();
+        var isUnsupported = UnsupportedSnapshotHints.Any(hint => lower.Contains(hint, StringComparison.Ordinal));
+        if (isUnsupported)
+        {
+            return new SnapshotOperationException(
+                $"{action}快照 '{snapshotName}' 失败：当前架构或 UEFI/pflash 固件配置不支持在线快照（{ex.Message}）。可先停止实例后使用“一键重置差分盘”恢复干净初始态。",
+                isUnsupported: true,
+                innerException: ex);
+        }
+
+        return new SnapshotOperationException(
+            $"{action}快照 '{snapshotName}' 失败：{ex.Message}",
+            isUnsupported: false,
+            innerException: ex);
     }
 
     private async Task<string?> TryResolveOverlayPathAsync(string containerId, CancellationToken ct)

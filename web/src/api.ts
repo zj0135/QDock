@@ -8,6 +8,10 @@ import type {
   HealthResponse,
   ImageTemplate,
   InstanceItem,
+  InstanceSnapshotItem,
+  CreateSnapshotRequest,
+  RollbackSnapshotResponse,
+  ResetInstanceResponse,
   TemplatePullAcceptedResponse,
   TemplateStatusResponse
 } from './types'
@@ -108,6 +112,22 @@ export const api = {
   destroyInstance: (id: string) =>
     request<void>(`/api/instances/${encodeURIComponent(id)}`, {
       method: 'DELETE'
+    }),
+  getSnapshots: (id: string) =>
+    request<InstanceSnapshotItem[]>(`/api/instances/${encodeURIComponent(id)}/snapshots`),
+  createSnapshot: (id: string, payload: CreateSnapshotRequest) =>
+    request<InstanceSnapshotItem>(`/api/instances/${encodeURIComponent(id)}/snapshots`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  rollbackSnapshot: (id: string, name: string) =>
+    request<RollbackSnapshotResponse>(
+      `/api/instances/${encodeURIComponent(id)}/snapshots/${encodeURIComponent(name)}/rollback`,
+      { method: 'POST' }
+    ),
+  resetInstance: (id: string) =>
+    request<ResetInstanceResponse>(`/api/instances/${encodeURIComponent(id)}/reset`, {
+      method: 'POST'
     }),
   getBuilds: (status?: BuildJobStatus) => {
     const query = status !== undefined ? `?status=${encodeURIComponent(String(status))}` : ''

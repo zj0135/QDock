@@ -99,6 +99,14 @@ public sealed class Qcow2DiskService(
         string instanceId,
         CancellationToken ct = default)
     {
+        var (baseHostPath, _) = ResolveBaseImage(baseImageRef);
+        if (!File.Exists(baseHostPath))
+        {
+            throw new FileNotFoundException(
+                $"Base image '{baseImageRef}' was not found at '{baseHostPath}'.",
+                baseHostPath);
+        }
+
         var (overlayFullPath, _) = ResolveOverlay(overlayHostPath);
         if (!TryDeleteOverlayFile(overlayFullPath))
         {

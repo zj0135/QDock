@@ -1986,6 +1986,8 @@ onBeforeUnmount(() => {
             :serial-lines="activeSerialBuffer.lines"
             :serial-truncated="activeSerialBuffer.truncated"
             :visible="rightTab === 'desktop'"
+            @instance-updated="upsertInstance"
+            @notify="pushToast"
           />
         </div>
 

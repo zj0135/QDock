@@ -160,3 +160,35 @@ public sealed record BuildLogsResponse(
     BuildJobStatus Status,
     IReadOnlyList<string> Lines,
     bool Truncated);
+
+public sealed record CreateSnapshotRequest(
+    string? SnapshotName = null,
+    string? Description = null);
+
+public sealed record SnapshotResponse(
+    string Id,
+    string InstanceId,
+    string SnapshotName,
+    string? Description,
+    DateTimeOffset CreatedAt)
+{
+    public static SnapshotResponse From(InstanceSnapshot snapshot) => new(
+        snapshot.Id,
+        snapshot.InstanceId,
+        snapshot.SnapshotName,
+        snapshot.Description,
+        snapshot.CreatedAt);
+}
+
+public sealed record RollbackSnapshotResponse(
+    InstanceResponse Instance,
+    SnapshotResponse Snapshot,
+    string? VmStatus,
+    bool Paused,
+    string Message);
+
+public sealed record ResetInstanceResponse(
+    InstanceResponse Instance,
+    int ClearedSnapshots,
+    bool CanRestart,
+    string Message);

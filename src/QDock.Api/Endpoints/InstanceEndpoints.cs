@@ -27,6 +27,80 @@ public static class InstanceEndpoints
     private const int MaxCpuCores = 64;
     private const long MinMemoryMb = 256;
     private const long MaxMemoryMb = 1024 * 1024;
+    private const int MaxSnapshotDescriptionLength = 500;
+
+    private static readonly Lock SnapshotLockGuard = new();
+    private static readonly Dictionary<string, SnapshotLockEntry> SnapshotLocks = new(StringComparer.Ordinal);
+
+    private sealed class SnapshotLockEntry
+    {
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+        public int RefCount { get; set; }
+    }
+
+    private sealed class SnapshotLockLease(string instanceId, SnapshotLockEntry entry) : IDisposable
+    {
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            entry.Gate.Release();
+            lock (SnapshotLockGuard)
+            {
+                entry.RefCount--;
+                if (entry.RefCount == 0 &&
+                    SnapshotLocks.TryGetValue(instanceId, out var current) &&
+                    ReferenceEquals(current, entry))
+                {
+                    SnapshotLocks.Remove(instanceId);
+                    entry.Gate.Dispose();
+                }
+            }
+        }
+    }
+
+    private static async Task<IDisposable> AcquireSnapshotLockAsync(string instanceId, CancellationToken ct)
+    {
+        SnapshotLockEntry entry;
+        lock (SnapshotLockGuard)
+        {
+            if (!SnapshotLocks.TryGetValue(instanceId, out entry!))
+            {
+                entry = new SnapshotLockEntry();
+                SnapshotLocks[instanceId] = entry;
+            }
+
+            entry.RefCount++;
+        }
+
+        try
+        {
+            await entry.Gate.WaitAsync(ct);
+            return new SnapshotLockLease(instanceId, entry);
+        }
+        catch
+        {
+            lock (SnapshotLockGuard)
+            {
+                entry.RefCount--;
+                if (entry.RefCount == 0 &&
+                    SnapshotLocks.TryGetValue(instanceId, out var current) &&
+                    ReferenceEquals(current, entry))
+                {
+                    SnapshotLocks.Remove(instanceId);
+                    entry.Gate.Dispose();
+                }
+            }
+
+            throw;
+        }
+    }
 
     public static RouteGroupBuilder MapInstanceEndpoints(this IEndpointRouteBuilder app)
     {
@@ -599,7 +673,469 @@ public static class InstanceEndpoints
             }
         });
 
+        group.MapGet("/{id}/snapshots", async (
+            string id,
+            QDockDbContext db,
+            CancellationToken ct) =>
+        {
+            var instance = await db.Instances
+                .AsNoTracking()
+                .FirstOrDefaultAsync(i => i.Id == id, ct);
+
+            if (instance is null)
+            {
+                return Results.NotFound(new { error = $"Instance '{id}' not found." });
+            }
+
+            if (instance.Status == InstanceStatus.Destroyed)
+            {
+                return Results.Conflict(new { error = $"Instance '{id}' has been destroyed." });
+            }
+
+            if (instance.Mode != RuntimeMode.SystemModeDesktop)
+            {
+                return Results.BadRequest(new { error = "Snapshots are only supported for system-mode desktop instances." });
+            }
+
+            var snapshots = await db.InstanceSnapshots
+                .AsNoTracking()
+                .Where(s => s.InstanceId == id)
+                .OrderByDescending(s => s.CreatedAt)
+                .ThenByDescending(s => s.SnapshotName)
+                .ToListAsync(ct);
+
+            return Results.Ok(snapshots.Select(SnapshotResponse.From).ToList());
+        });
+
+        group.MapPost("/{id}/snapshots", async (
+            string id,
+            CreateSnapshotRequest req,
+            QDockDbContext db,
+            IEnumerable<IRuntimeProvider> providers,
+            ILoggerFactory loggerFactory,
+            CancellationToken ct) =>
+        {
+            var logger = loggerFactory.CreateLogger("QDock.Instances");
+            if (!DockerQemuSystemProvider.IsValidSnapshotName(req.SnapshotName))
+            {
+                return Results.BadRequest(new
+                {
+                    error = "快照名称不合法：须为 1–64 位 ASCII 字符（字母、数字、点、下划线、连字符），且以字母或数字开头。"
+                });
+            }
+
+            var snapshotName = req.SnapshotName!;
+            var description = string.IsNullOrWhiteSpace(req.Description) ? null : req.Description.Trim();
+            if (description is not null && description.Length > MaxSnapshotDescriptionLength)
+            {
+                return Results.BadRequest(new
+                {
+                    error = $"快照描述长度不能超过 {MaxSnapshotDescriptionLength} 个字符。"
+                });
+            }
+
+            using var opLock = await AcquireSnapshotLockAsync(id, ct);
+
+            var instance = await db.Instances
+                .AsNoTracking()
+                .FirstOrDefaultAsync(i => i.Id == id, ct);
+
+            if (instance is null)
+            {
+                return Results.NotFound(new { error = $"Instance '{id}' not found." });
+            }
+
+            if (instance.Status == InstanceStatus.Destroyed)
+            {
+                return Results.Conflict(new { error = $"Instance '{id}' has been destroyed." });
+            }
+
+            if (instance.Mode != RuntimeMode.SystemModeDesktop)
+            {
+                return Results.BadRequest(new { error = "Snapshots are only supported for system-mode desktop instances." });
+            }
+
+            if (instance.Status != InstanceStatus.Running)
+            {
+                return Results.Conflict(new
+                {
+                    error = $"仅 Running 状态的系统级实例支持创建快照（当前状态：{instance.Status}）。"
+                });
+            }
+
+            if (string.IsNullOrWhiteSpace(instance.ContainerId) || instance.QmpHostPort is not (> 0 and <= 65535))
+            {
+                return Results.Conflict(new
+                {
+                    error = $"Instance '{id}' does not have an active container or valid QMP host port."
+                });
+            }
+
+            var exists = await db.InstanceSnapshots
+                .AsNoTracking()
+                .AnyAsync(s => s.InstanceId == id && s.SnapshotName == snapshotName, ct);
+            if (exists)
+            {
+                return Results.Conflict(new
+                {
+                    error = $"实例 '{id}' 已存在同名快照 '{snapshotName}'。"
+                });
+            }
+
+            var provider = providers.FirstOrDefault(p => p.SupportedMode == instance.Mode);
+            if (provider is not ISnapshotCapableProvider snapshotProvider)
+            {
+                return Results.BadRequest(new
+                {
+                    error = $"Runtime mode '{instance.Mode}' does not support online snapshots."
+                });
+            }
+
+            var endpoint = new RuntimeEndpoint(
+                instance.ContainerId,
+                instance.SshHostPort,
+                instance.VncHostPort,
+                instance.QmpHostPort);
+
+            try
+            {
+                await snapshotProvider.CreateSnapshotAsync(endpoint, snapshotName, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to create snapshot '{SnapshotName}' for instance {InstanceId}", snapshotName, id);
+                return MapSnapshotErrorResult(ex);
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            var snapshot = new InstanceSnapshot
+            {
+                Id = $"snap_{Guid.NewGuid():N}"[..13],
+                InstanceId = instance.Id,
+                SnapshotName = snapshotName,
+                Description = description,
+                CreatedAt = now
+            };
+
+            db.InstanceSnapshots.Add(snapshot);
+            try
+            {
+                await db.SaveChangesAsync(CancellationToken.None);
+            }
+            catch (DbUpdateException ex)
+            {
+                logger.LogWarning(ex, "Failed to persist snapshot '{SnapshotName}' for instance {InstanceId}", snapshotName, id);
+                return Results.Conflict(new
+                {
+                    error = $"快照 '{snapshotName}' 已在虚拟机内执行，但写入数据库发生冲突（可能存在同名记录）。"
+                });
+            }
+
+            await TouchInstanceLastActiveAsync(db, instance.Id, now);
+
+            return Results.Created(
+                $"/api/instances/{instance.Id}/snapshots/{Uri.EscapeDataString(snapshot.SnapshotName)}",
+                SnapshotResponse.From(snapshot));
+        });
+
+        group.MapPost("/{id}/snapshots/{name}/rollback", async (
+            string id,
+            string name,
+            QDockDbContext db,
+            IEnumerable<IRuntimeProvider> providers,
+            IOptions<QDockOptions> options,
+            ILoggerFactory loggerFactory,
+            CancellationToken ct) =>
+        {
+            var logger = loggerFactory.CreateLogger("QDock.Instances");
+            if (!DockerQemuSystemProvider.IsValidSnapshotName(name))
+            {
+                return Results.BadRequest(new
+                {
+                    error = "快照名称不合法：须为 1–64 位 ASCII 字符（字母、数字、点、下划线、连字符），且以字母或数字开头。"
+                });
+            }
+
+            using var opLock = await AcquireSnapshotLockAsync(id, ct);
+
+            var instance = await db.Instances
+                .AsNoTracking()
+                .Include(i => i.Template)
+                .FirstOrDefaultAsync(i => i.Id == id, ct);
+
+            if (instance is null)
+            {
+                return Results.NotFound(new { error = $"Instance '{id}' not found." });
+            }
+
+            if (instance.Status == InstanceStatus.Destroyed)
+            {
+                return Results.Conflict(new { error = $"Instance '{id}' has been destroyed." });
+            }
+
+            if (instance.Mode != RuntimeMode.SystemModeDesktop)
+            {
+                return Results.BadRequest(new { error = "Snapshot rollback is only supported for system-mode desktop instances." });
+            }
+
+            if (instance.Status != InstanceStatus.Running)
+            {
+                return Results.Conflict(new
+                {
+                    error = $"仅 Running 状态的系统级实例支持回滚快照（当前状态：{instance.Status}）。"
+                });
+            }
+
+            var snapshot = await db.InstanceSnapshots
+                .AsNoTracking()
+                .FirstOrDefaultAsync(s => s.InstanceId == id && s.SnapshotName == name, ct);
+            if (snapshot is null)
+            {
+                return Results.NotFound(new { error = $"实例 '{id}' 不存在快照 '{name}'。" });
+            }
+
+            if (string.IsNullOrWhiteSpace(instance.ContainerId) || instance.QmpHostPort is not (> 0 and <= 65535))
+            {
+                return Results.Conflict(new
+                {
+                    error = $"Instance '{id}' does not have an active container or valid QMP host port."
+                });
+            }
+
+            var provider = providers.FirstOrDefault(p => p.SupportedMode == instance.Mode);
+            if (provider is not ISnapshotCapableProvider snapshotProvider)
+            {
+                return Results.BadRequest(new
+                {
+                    error = $"Runtime mode '{instance.Mode}' does not support snapshot rollback."
+                });
+            }
+
+            var endpoint = new RuntimeEndpoint(
+                instance.ContainerId,
+                instance.SshHostPort,
+                instance.VncHostPort,
+                instance.QmpHostPort);
+
+            string? vmStatus = null;
+            var vmRunning = true;
+            try
+            {
+                if (snapshotProvider is DockerQemuSystemProvider systemProvider)
+                {
+                    (vmStatus, vmRunning) = await systemProvider.RollbackSnapshotWithStatusAsync(endpoint, name, ct);
+                }
+                else
+                {
+                    await snapshotProvider.RollbackSnapshotAsync(endpoint, name, ct);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to roll back snapshot '{SnapshotName}' for instance {InstanceId}", name, id);
+                return MapSnapshotErrorResult(ex);
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            await TouchInstanceLastActiveAsync(db, instance.Id, now);
+            instance.LastActiveAt = now;
+
+            var message = vmRunning
+                ? $"已回滚至快照 '{name}'。"
+                : $"已回滚至快照 '{name}'，但当前 QEMU 虚拟机处于暂停态（status={vmStatus ?? "paused"}），请检查桌面画面或虚拟机状态。";
+
+            return Results.Ok(new RollbackSnapshotResponse(
+                InstanceResponse.From(instance, options.Value),
+                SnapshotResponse.From(snapshot),
+                vmStatus,
+                Paused: !vmRunning,
+                message));
+        });
+
+        group.MapPost("/{id}/reset", async (
+            string id,
+            QDockDbContext db,
+            IEnumerable<IRuntimeProvider> providers,
+            Qcow2DiskService diskService,
+            IOptions<QDockOptions> options,
+            ILoggerFactory loggerFactory,
+            CancellationToken ct) =>
+        {
+            var logger = loggerFactory.CreateLogger("QDock.Instances");
+            using var opLock = await AcquireSnapshotLockAsync(id, ct);
+
+            var instance = await db.Instances
+                .Include(i => i.Template)
+                .FirstOrDefaultAsync(i => i.Id == id, ct);
+
+            if (instance is null)
+            {
+                return Results.NotFound(new { error = $"Instance '{id}' not found." });
+            }
+
+            if (instance.Status == InstanceStatus.Destroyed)
+            {
+                return Results.Conflict(new { error = $"Instance '{id}' has been destroyed." });
+            }
+
+            if (instance.Mode != RuntimeMode.SystemModeDesktop)
+            {
+                return Results.BadRequest(new { error = "Overlay disk reset is only supported for system-mode desktop instances." });
+            }
+
+            if (instance.Status is not (InstanceStatus.Stopped or InstanceStatus.Error))
+            {
+                return Results.Conflict(new
+                {
+                    error = $"请先停止实例后再重置差分盘（当前状态：{instance.Status}）。"
+                });
+            }
+
+            var provider = providers.FirstOrDefault(p => p.SupportedMode == instance.Mode);
+            if (provider is not null && !string.IsNullOrWhiteSpace(instance.ContainerId))
+            {
+                var endpoint = new RuntimeEndpoint(
+                    instance.ContainerId,
+                    instance.SshHostPort,
+                    instance.VncHostPort,
+                    instance.QmpHostPort);
+
+                if (await provider.ProbeReadyAsync(endpoint, ct))
+                {
+                    return Results.Conflict(new
+                    {
+                        error = "关联容器仍在运行，请先停止实例后再重置差分盘。"
+                    });
+                }
+            }
+
+            if (instance.Template is null)
+            {
+                return Results.Conflict(new
+                {
+                    error = $"Instance '{id}' has no associated image template and cannot reset its overlay disk."
+                });
+            }
+
+            var overlayPath = string.IsNullOrWhiteSpace(instance.OverlayPath)
+                ? Path.Combine(options.Value.OverlaysDir, $"{instance.Id}.qcow2")
+                : instance.OverlayPath;
+
+            try
+            {
+                await diskService.RecreateOverlayAsync(instance.Template.ImageRef, overlayPath, instance.Id, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (FileNotFoundException ex)
+            {
+                return Results.NotFound(new { error = ex.Message });
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+            catch (TimeoutException ex)
+            {
+                return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status504GatewayTimeout);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to reset overlay disk for instance {InstanceId}", id);
+                return Results.Json(
+                    new { error = $"重置差分盘失败：{ex.Message}" },
+                    statusCode: StatusCodes.Status502BadGateway);
+            }
+
+            var oldSnapshots = await db.InstanceSnapshots
+                .Where(s => s.InstanceId == instance.Id)
+                .ToListAsync(CancellationToken.None);
+            var clearedCount = oldSnapshots.Count;
+            if (clearedCount > 0)
+            {
+                db.InstanceSnapshots.RemoveRange(oldSnapshots);
+            }
+
+            instance.OverlayPath = overlayPath;
+            instance.LastActiveAt = DateTimeOffset.UtcNow;
+            instance.LastError = null;
+            instance.RowVersion++;
+
+            try
+            {
+                await db.SaveChangesAsync(CancellationToken.None);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                await db.Entry(instance).ReloadAsync(CancellationToken.None);
+                return Results.Conflict(new
+                {
+                    error = $"Instance '{id}' was modified concurrently during overlay reset (current status: {instance.Status})."
+                });
+            }
+
+            var canRestart = instance.Status == InstanceStatus.Stopped && !string.IsNullOrWhiteSpace(instance.ContainerId);
+            var message = instance.Status switch
+            {
+                InstanceStatus.Stopped when canRestart =>
+                    $"差分盘已重置为干净初始态，已清空 {clearedCount} 条历史快照记录，可直接重新启动实例。",
+                InstanceStatus.Stopped =>
+                    $"差分盘已重置为干净初始态，已清空 {clearedCount} 条历史快照记录，但当前实例无关联容器，如需运行请销毁后重新创建。",
+                _ =>
+                    $"差分盘已重置为干净初始态，已清空 {clearedCount} 条历史快照记录。当前实例仍为 Error 状态（状态机仅允许 Error -> Destroyed），如需运行请销毁后重新创建。"
+            };
+
+            logger.LogInformation(
+                "Reset overlay disk {OverlayPath} for instance {InstanceId} (status={Status}, clearedSnapshots={ClearedSnapshots}).",
+                overlayPath, instance.Id, instance.Status, clearedCount);
+
+            return Results.Ok(new ResetInstanceResponse(
+                InstanceResponse.From(instance, options.Value),
+                clearedCount,
+                canRestart,
+                message));
+        });
+
         return group;
+    }
+
+    private static IResult MapSnapshotErrorResult(Exception ex) => ex switch
+    {
+        ArgumentException => Results.BadRequest(new { error = ex.Message }),
+        SnapshotOperationException { IsUnsupported: true } =>
+            Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status422UnprocessableEntity),
+        TimeoutException =>
+            Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status504GatewayTimeout),
+        SnapshotOperationException or InvalidOperationException or IOException =>
+            Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status502BadGateway),
+        _ => Results.Problem(
+            title: "Snapshot operation failed",
+            detail: ex.Message,
+            statusCode: StatusCodes.Status500InternalServerError)
+    };
+
+    private static async Task TouchInstanceLastActiveAsync(QDockDbContext db, string instanceId, DateTimeOffset now)
+    {
+        try
+        {
+            await db.Instances
+                .Where(i => i.Id == instanceId)
+                .ExecuteUpdateAsync(s => s.SetProperty(i => i.LastActiveAt, now), CancellationToken.None);
+        }
+        catch
+        {
+            // Non-critical telemetry update.
+        }
     }
 
     /// <summary>

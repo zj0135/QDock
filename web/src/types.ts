@@ -194,6 +194,34 @@ export interface CreateInstanceRequest {
   artifactJobId?: string
 }
 
+export interface InstanceSnapshotItem {
+  id: string
+  instanceId: string
+  snapshotName: string
+  description?: string | null
+  createdAt: string
+}
+
+export interface CreateSnapshotRequest {
+  snapshotName: string
+  description?: string
+}
+
+export interface RollbackSnapshotResponse {
+  instance: InstanceItem
+  snapshot: InstanceSnapshotItem
+  vmStatus?: string | null
+  paused: boolean
+  message: string
+}
+
+export interface ResetInstanceResponse {
+  instance: InstanceItem
+  clearedSnapshots: number
+  canRestart: boolean
+  message: string
+}
+
 export function statusLabel(status: InstanceStatus): string {
   switch (status) {
     case 0: return 'Pending'
