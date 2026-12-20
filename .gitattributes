@@ -1,0 +1,4 @@
+# Ensure shell scripts always use LF line endings on Windows and Linux
+*.sh text eol=lf
+Dockerfile text eol=lf
+.dockerignore text eol=lf

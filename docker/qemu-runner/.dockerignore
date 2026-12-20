@@ -1,0 +1,11 @@
+# Exclude documentation and local temporary files from Docker build context
+README.md
+*.md
+.git
+.gitignore
+*.qcow2
+*.raw
+*.img
+*.fd
+*.log
+tmp/
