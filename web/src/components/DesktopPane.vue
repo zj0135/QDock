@@ -314,6 +314,7 @@ function connect(instanceId: string, isRetry = false) {
   client.resizeSession = false
   client.scaleViewport = true
   client.focusOnClick = true
+  client.showDotCursor = true
   client.viewOnly = props.instance.status !== 3
 
   let securityFailureMessage: string | null = null
@@ -422,7 +423,7 @@ function handleCtrlAltDel() {
 }
 
 function syncFullscreenState() {
-  isFullscreen.value = document.fullscreenElement === desktopRootRef.value && desktopRootRef.value !== null
+  isFullscreen.value = document.fullscreenElement !== null && document.fullscreenElement === document.documentElement
   void nextTick(() => {
     window.requestAnimationFrame(() => {
       refreshViewportScale()
@@ -431,13 +432,14 @@ function syncFullscreenState() {
 }
 
 async function toggleFullscreen() {
-  const root = desktopRootRef.value
-  if (!root) return
   try {
-    if (document.fullscreenElement === root) {
+    if (document.fullscreenElement) {
       await document.exitFullscreen()
-    } else if (root.requestFullscreen) {
-      await root.requestFullscreen()
+    } else if (document.documentElement.requestFullscreen) {
+      // 必须对 documentElement 请求全屏：noVNC 在触屏设备上会用挂在 document.body 下的
+      // fixed canvas 绘制虚拟光标，若只让桌面容器进入全屏，该 canvas 不在全屏元素子树内，
+      // 浏览器不会渲染它，表现为全屏后鼠标移到桌面上看不到光标。
+      await document.documentElement.requestFullscreen()
     }
   } catch {
     // 浏览器策略阻止全屏时静默忽略，避免产生未处理 Promise 拒绝
@@ -834,7 +836,7 @@ onBeforeUnmount(() => {
   clearResizeTimer()
   document.removeEventListener('fullscreenchange', syncFullscreenState)
   document.removeEventListener('keydown', handleDocumentKeydown)
-  if (desktopRootRef.value && document.fullscreenElement === desktopRootRef.value) {
+  if (document.fullscreenElement) {
     void document.exitFullscreen().catch(() => {})
   }
   resizeObserver?.disconnect()
@@ -846,7 +848,8 @@ onBeforeUnmount(() => {
 <template>
   <div
     ref="desktopRootRef"
-    class="flex min-h-0 flex-1 flex-col bg-slate-950"
+    class="flex flex-col bg-slate-950"
+    :class="isFullscreen ? 'fixed inset-0 z-[100]' : 'min-h-0 flex-1'"
   >
     <!-- Toolbar -->
     <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/70 px-3 py-1.5 text-xs">
