@@ -37,7 +37,7 @@ public sealed class InstanceStateMachine(IInstanceStateNotifier notifier, ILogge
         {
             [InstanceStatus.Pending] = [InstanceStatus.Provisioning, InstanceStatus.Error],
             [InstanceStatus.Provisioning] = [InstanceStatus.Starting, InstanceStatus.Error],
-            [InstanceStatus.Starting] = [InstanceStatus.Running, InstanceStatus.Error],
+            [InstanceStatus.Starting] = [InstanceStatus.Running, InstanceStatus.Error, InstanceStatus.Destroyed],
             [InstanceStatus.Running] = [InstanceStatus.Stopping, InstanceStatus.Error],
             // Stopping -> Error 为停止/销毁过程中出现底层异常时的兜底路径，避免实例卡在 Stopping。
             [InstanceStatus.Stopping] = [InstanceStatus.Stopped, InstanceStatus.Destroyed, InstanceStatus.Error],
@@ -97,6 +97,11 @@ public sealed class InstanceStateMachine(IInstanceStateNotifier notifier, ILogge
         else if (target == InstanceStatus.Running)
         {
             instance.LastError = null;
+            instance.LastActiveAt = DateTimeOffset.UtcNow;
+        }
+        else if (target == InstanceStatus.Starting)
+        {
+            // 进入 Starting 即刷新启动计时起点，供 ReadinessProbeService 判断启动超时。
             instance.LastActiveAt = DateTimeOffset.UtcNow;
         }
         else if (target == InstanceStatus.Stopped)

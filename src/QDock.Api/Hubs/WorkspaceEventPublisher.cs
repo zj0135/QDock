@@ -8,7 +8,7 @@ namespace QDock.Api.Hubs;
 /// SignalR 事件统一发布入口：状态机、镜像拉取服务及后续 T2.2/T4.2 均通过这里广播事件。
 /// </summary>
 public sealed class WorkspaceEventPublisher(IHubContext<WorkspaceHub> hub, ILogger<WorkspaceEventPublisher> logger)
-    : IInstanceStateNotifier
+    : IInstanceStateNotifier, ISerialLogNotifier
 {
     public Task InstanceStatusChangedAsync(
         string instanceId,
@@ -47,6 +47,12 @@ public sealed class WorkspaceEventPublisher(IHubContext<WorkspaceHub> hub, ILogg
         SendAsync(
             WorkspaceEvents.BuildJobStatusChanged,
             new BuildJobStatusChangedEvent(jobId, status, exitCode, artifactCount, message),
+            ct);
+
+    public Task SerialLogReceivedAsync(string instanceId, string line, CancellationToken ct = default) =>
+        SendAsync(
+            WorkspaceEvents.SerialLogReceived,
+            new SerialLogReceivedEvent(instanceId, line),
             ct);
 
     public Task HostMetricsUpdatedAsync(

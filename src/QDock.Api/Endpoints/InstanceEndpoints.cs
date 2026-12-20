@@ -7,6 +7,7 @@ using QDock.Core.Orchestration;
 using QDock.Core.Persistence;
 using QDock.Core.Runtime;
 using QDock.Runtime.Docker;
+using QDock.Worker;
 
 namespace QDock.Api.Endpoints;
 
@@ -129,8 +130,6 @@ public static class InstanceEndpoints
                     await pullService.WaitForImageAsync(template.Id, template.ImageRef, template.Arch, ct);
                 }
 
-                await stateMachine.TransitionAsync(db, instance, InstanceStatus.Starting, "正在启动容器", ct: ct);
-
                 var artifactPath = Path.Combine(options.Value.ArtifactsDir, instance.Id);
                 var overlayHostPath = template.Mode == RuntimeMode.SystemModeDesktop
                     ? Path.Combine(options.Value.OverlaysDir, $"{instance.Id}.qcow2")
@@ -155,11 +154,13 @@ public static class InstanceEndpoints
                     throw new InvalidOperationException("Container started but is not running.");
                 }
 
-                // 容器已通过就绪探测，使用 CancellationToken.None 完成最终落库，避免尾声断连导致运行中容器与数据库状态不一致。
+                // 容器已确认运行后再进入 Starting，避免就绪探测服务在容器尚未创建/启动完成时误判失败。
+                // 系统级实例保持 Starting，交由 ReadinessProbeService 探测 SSH Banner 后切为 Running；用户级实例直接进入 Running。
                 await stateMachine.TransitionAsync(
                     db,
                     instance,
-                    InstanceStatus.Running,
+                    InstanceStatus.Starting,
+                    "正在启动容器",
                     mutate: i =>
                     {
                         i.ContainerId = endpoint.ContainerId;
@@ -169,6 +170,15 @@ public static class InstanceEndpoints
                         i.OverlayPath = overlayHostPath;
                     },
                     ct: CancellationToken.None);
+
+                if (template.Mode == RuntimeMode.UserModeBuild)
+                {
+                    await stateMachine.TransitionAsync(
+                        db,
+                        instance,
+                        InstanceStatus.Running,
+                        ct: CancellationToken.None);
+                }
 
                 return Results.Created(
                     $"/api/instances/{instance.Id}",
@@ -288,24 +298,18 @@ public static class InstanceEndpoints
 
             try
             {
-                await stateMachine.TransitionAsync(db, instance, InstanceStatus.Starting, "正在重新启动容器", ct: ct);
-
                 var endpoint = new RuntimeEndpoint(
                     instance.ContainerId,
                     instance.SshHostPort,
                     instance.VncHostPort,
                     instance.QmpHostPort);
 
+                // 先确认容器确实启动成功，再进入 Starting，避免探测服务在容器尚未恢复运行时误判容器已退出。
                 var started = await provider.StartExistingAsync(endpoint, ct);
                 if (!started || !await provider.ProbeReadyAsync(endpoint, ct))
                 {
                     const string message = "Container could not be started (it may have been removed outside QDock).";
-                    await stateMachine.TransitionAsync(
-                        db,
-                        instance,
-                        InstanceStatus.Error,
-                        message,
-                        ct: CancellationToken.None);
+                    await TransitionStartFailureAsync(stateMachine, db, instance, message, logger);
                     return Results.Conflict(new { error = message });
                 }
 
@@ -316,7 +320,8 @@ public static class InstanceEndpoints
                     await stateMachine.TransitionAsync(
                         db,
                         instance,
-                        InstanceStatus.Running,
+                        InstanceStatus.Starting,
+                        "正在重新启动容器",
                         mutate: i =>
                         {
                             i.SshHostPort = endpoint.SshHostPort;
@@ -327,6 +332,12 @@ public static class InstanceEndpoints
                 }
                 else
                 {
+                    await stateMachine.TransitionAsync(
+                        db,
+                        instance,
+                        InstanceStatus.Starting,
+                        "正在重新启动容器",
+                        ct: CancellationToken.None);
                     await stateMachine.TransitionAsync(db, instance, InstanceStatus.Running, ct: CancellationToken.None);
                 }
 
@@ -338,16 +349,11 @@ public static class InstanceEndpoints
             }
             catch (Exception ex)
             {
-                if (instance.Status == InstanceStatus.Starting)
+                if (instance.Status is InstanceStatus.Starting or InstanceStatus.Stopped)
                 {
                     try
                     {
-                        await stateMachine.TransitionAsync(
-                            db,
-                            instance,
-                            InstanceStatus.Error,
-                            ex.Message,
-                            ct: CancellationToken.None);
+                        await TransitionStartFailureAsync(stateMachine, db, instance, ex.Message, logger);
                     }
                     catch (Exception persistEx)
                     {
@@ -448,6 +454,7 @@ public static class InstanceEndpoints
             QDockDbContext db,
             IEnumerable<IRuntimeProvider> providers,
             InstanceStateMachine stateMachine,
+            ReadinessProbeService readinessProbeService,
             ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
@@ -463,7 +470,8 @@ public static class InstanceEndpoints
                 return Results.NoContent();
             }
 
-            // 运行中实例先流转到 Stopping，符合 Running -> Stopping -> Destroyed 状态图。
+            // 运行中实例先流转到 Stopping，符合 Running -> Stopping -> Destroyed 状态图；
+            // Starting 实例允许直接销毁以取消长时间启动，并立即停止其串口日志泵。
             if (instance.Status == InstanceStatus.Running)
             {
                 try
@@ -474,6 +482,10 @@ public static class InstanceEndpoints
                 {
                     return Results.Conflict(new { error = ex.Message });
                 }
+            }
+            else if (instance.Status == InstanceStatus.Starting)
+            {
+                readinessProbeService.StopSerialLogPump(instance.Id);
             }
             else if (!stateMachine.CanTransition(instance.Status, InstanceStatus.Destroyed))
             {
@@ -500,7 +512,7 @@ public static class InstanceEndpoints
                     }
                 }
 
-                await stateMachine.TransitionAsync(db, instance, InstanceStatus.Destroyed, ct: CancellationToken.None);
+                await CompleteDestroyAsync(stateMachine, db, instance, logger);
                 return Results.NoContent();
             }
             catch (Exception ex) when (ex is InvalidStateTransitionException or StateConcurrencyConflictException)
@@ -509,7 +521,7 @@ public static class InstanceEndpoints
             }
             catch (Exception ex)
             {
-                if (instance.Status == InstanceStatus.Stopping)
+                if (instance.Status is InstanceStatus.Stopping or InstanceStatus.Starting)
                 {
                     try
                     {
@@ -534,6 +546,90 @@ public static class InstanceEndpoints
         });
 
         return group;
+    }
+
+    /// <summary>
+    /// 容器已销毁后落库 Destroyed。若销毁期间就绪探测等并发操作把实例从 Starting 改为 Running/Error，
+    /// 乐观锁会冲突；此时重新读取最新状态并按允许的状态图收敛到 Destroyed，避免出现“容器已删但 DB 仍 Running”。
+    /// </summary>
+    private static async Task CompleteDestroyAsync(
+        InstanceStateMachine stateMachine,
+        QDockDbContext db,
+        Instance instance,
+        ILogger logger)
+    {
+        try
+        {
+            await stateMachine.TransitionAsync(db, instance, InstanceStatus.Destroyed, ct: CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is StateConcurrencyConflictException or InvalidStateTransitionException)
+        {
+            await db.Entry(instance).ReloadAsync(CancellationToken.None);
+            logger.LogInformation(
+                ex,
+                "Instance {InstanceId} changed state concurrently during destroy (current status: {Status}); reconciling to Destroyed after container removal.",
+                instance.Id, instance.Status);
+
+            if (instance.Status == InstanceStatus.Destroyed)
+            {
+                return;
+            }
+
+            if (instance.Status == InstanceStatus.Running)
+            {
+                await stateMachine.TransitionAsync(
+                    db,
+                    instance,
+                    InstanceStatus.Stopping,
+                    "正在销毁实例",
+                    ct: CancellationToken.None);
+            }
+
+            if (!stateMachine.CanTransition(instance.Status, InstanceStatus.Destroyed))
+            {
+                throw;
+            }
+
+            await stateMachine.TransitionAsync(db, instance, InstanceStatus.Destroyed, ct: CancellationToken.None);
+        }
+    }
+
+    private static async Task TransitionStartFailureAsync(
+        InstanceStateMachine stateMachine,
+        QDockDbContext db,
+        Instance instance,
+        string message,
+        ILogger logger)
+    {
+        try
+        {
+            if (instance.Status == InstanceStatus.Stopped)
+            {
+                await stateMachine.TransitionAsync(
+                    db,
+                    instance,
+                    InstanceStatus.Starting,
+                    "正在重新启动容器",
+                    ct: CancellationToken.None);
+            }
+
+            if (instance.Status == InstanceStatus.Starting)
+            {
+                await stateMachine.TransitionAsync(
+                    db,
+                    instance,
+                    InstanceStatus.Error,
+                    message,
+                    ct: CancellationToken.None);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidStateTransitionException or StateConcurrencyConflictException)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not transition instance {InstanceId} to Error after start failure (current status: {Status})",
+                instance.Id, instance.Status);
+        }
     }
 
     private static string BuildStartConflictMessage(Instance instance) => instance.Status switch

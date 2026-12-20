@@ -17,6 +17,7 @@ public static class WorkspaceEvents
     public const string TemplatePullProgress = nameof(TemplatePullProgress);
     public const string BuildLogReceived = nameof(BuildLogReceived);
     public const string BuildJobStatusChanged = nameof(BuildJobStatusChanged);
+    public const string SerialLogReceived = nameof(SerialLogReceived);
     public const string HostMetricsUpdated = nameof(HostMetricsUpdated);
 }
 
@@ -32,5 +33,7 @@ public sealed record BuildJobStatusChangedEvent(
     int? ExitCode,
     int ArtifactCount,
     string? Message);
+
+public sealed record SerialLogReceivedEvent(string InstanceId, string Line);
 
 public sealed record HostMetricsUpdatedEvent(double CpuUsage, double MemUsedMb, double MemTotalMb);

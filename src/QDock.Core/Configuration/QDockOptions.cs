@@ -47,6 +47,11 @@ public sealed class QDockOptions
     public int SystemSshConnectTimeoutSeconds { get; set; } = 10;
 
     /// <summary>
+    /// 系统级实例启动就绪探测超时（秒），超时后标记 Error 并停止容器。
+    /// </summary>
+    public int SystemStartupTimeoutSeconds { get; set; } = 300;
+
+    /// <summary>
     /// When true, automatically detects the host OS system proxy and injects it into build containers
     /// (rewriting localhost/127.0.0.1 to host.docker.internal).
     /// </summary>

@@ -80,6 +80,7 @@ builder.Services.AddSingleton<HostQuotaGuard>();
 builder.Services.AddSingleton<WorkspaceArtifactService>();
 builder.Services.AddSingleton<WorkspaceEventPublisher>();
 builder.Services.AddSingleton<IInstanceStateNotifier>(sp => sp.GetRequiredService<WorkspaceEventPublisher>());
+builder.Services.AddSingleton<ISerialLogNotifier>(sp => sp.GetRequiredService<WorkspaceEventPublisher>());
 builder.Services.AddSingleton<TemplatePullService>();
 builder.Services.AddSingleton<BuildJobService>();
 builder.Services.AddQDockWorkers();
