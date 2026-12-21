@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <RootNamespace>QDock.Desktop</RootNamespace>
+    <AssemblyName>QDock.Desktop</AssemblyName>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+
+    <!-- 使用 AwA.Arc 控件库时禁用内置 AwAUI.Controls 标签命名空间，避免同名标签冲突 -->
+    <AwAUIMarkupBuiltInNamespaces>none</AwAUIMarkupBuiltInNamespaces>
+    <!-- 由 AppTailwind.Register() 在 Application.Initialize() 中手动注册，确保层叠顺序可控 -->
+    <AwAUITailwindRegister>false</AwAUITailwindRegister>
+    <EnableDefaultAwauiFileNesting>false</EnableDefaultAwauiFileNesting>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- AwAUI 与 AwA.Arc 0.3.0 对齐锁定版本 -->
+    <PackageReference Include="AwAUI.Desktop.App" Version="0.3.0" />
+    <PackageReference Include="AwAUI.Markup" Version="0.3.0" />
+    <PackageReference Include="AwAUI.Tailwind" Version="0.3.0" />
+    <PackageReference Include="AwAUI.WebView.Desktop" Version="0.3.0" />
+    <PackageReference Include="AwAUI.DevTools" Version="0.3.0" Condition="'$(Configuration)' == 'Debug'" />
+
+    <PackageReference Include="AwAUI.Arc.Core" Version="0.3.0" />
+    <PackageReference Include="AwAUI.Arc.Primitives" Version="0.3.0" />
+    <PackageReference Include="AwAUI.Arc.Fonts" Version="0.3.0" />
+    <PackageReference Include="AwAUI.Arc.Terminal" Version="0.3.0" />
+    <PackageReference Include="AwAUI.Arc.Tables" Version="0.3.0" />
+    <PackageReference Include="AwAUI.Arc.Charts" Version="0.3.0" />
+    <PackageReference Include="AwAUI.Arc.Editor.Controls" Version="0.3.0" />
+    <PackageReference Include="AwAUI.Arc.Monarch" Version="0.3.0" />
+
+    <!-- 后端进程托管与实时通信 -->
+    <PackageReference Include="CliWrap" Version="3.*" />
+    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.*" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AwAUITailwindStylesheet Include="Styles/app.css" ClassName="AppTailwind" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="Assets\log.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="Assets\novnc\**\*.*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

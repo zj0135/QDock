@@ -1,0 +1,288 @@
+<div class="flex h-full min-h-0 w-full flex-col overflow-hidden bg-surface">
+    <!-- 构建表单 -->
+    <div class="flex shrink-0 flex-col gap-2.5 overflow-x-hidden overflow-y-auto border-b border-border p-3">
+        <div class="flex flex-col gap-1">
+            <text class="text-xs text-muted">目标架构</text>
+            <Select Options="@ArchOptions" Value="@EffectiveArch" ValueChanged="OnArchChanged" Size="@ControlSize.Small" Placeholder="选择架构" />
+        </div>
+
+        <div class="flex flex-col gap-1">
+            <text class="text-xs text-muted">构建模板</text>
+            <Select Options="@TemplateOptions" Value="@(SelectedTemplate?.Id ?? string.Empty)" ValueChanged="OnTemplateChanged" Size="@ControlSize.Small" Placeholder="选择模板" />
+        </div>
+
+        <div class="flex flex-col gap-1">
+            <text class="text-xs text-muted">构建脚本</text>
+            <CodeEditor Class="h-28 w-full overflow-hidden rounded-control border border-border"
+                        LanguageId="shell"
+                        Text="@Command"
+                        OnTextChanged="v => Command = v"
+                        ShowLineNumbers="false"
+                        ShowMinimap="false"
+                        ShowCodeLens="false"
+                        ShowIndentGuides="false"
+                        StickyScroll="false"
+                        WordWrap="true"
+                        FontSize="12.5" />
+        </div>
+
+        <div class="flex flex-col gap-1">
+            <text class="text-xs text-muted">源码目录</text>
+            <div class="flex min-w-0 items-center gap-1.5">
+                <Input Class="min-w-0 flex-1"
+                       Value="@SourcePath"
+                       ValueChanged="v => SourcePath = v"
+                       Size="@ControlSize.Small"
+                       Placeholder="可选" />
+                <Button Variant="@ButtonVariant.Secondary" Size="@ControlSize.Small" OnClick="OnBrowseFolder">
+                    浏览
+                </Button>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2">
+            <div class="flex min-w-0 flex-col gap-1">
+                <text class="text-xs text-muted">CPU 核数</text>
+                <NumberField Class="w-full" Value="@CpuCores" Min="1" Max="64" Step="1" Size="@ControlSize.Small" ValueChanged="v => CpuCores = v" />
+            </div>
+            <div class="flex min-w-0 flex-col gap-1">
+                <text class="text-xs text-muted">内存 (MB)</text>
+                <NumberField Class="w-full" Value="@MemoryMb" Min="256" Max="1048576" Step="256" Size="@ControlSize.Small" ValueChanged="v => MemoryMb = v" />
+            </div>
+        </div>
+
+        @if (!string.IsNullOrEmpty(FormError))
+        {
+            <Alert Tone="@AlertTone.Danger" Description="@FormError" />
+        }
+
+        <Button Class="w-full"
+                Variant="@ButtonVariant.Primary"
+                Size="@ControlSize.Small"
+                Disabled="@(Submitting || SelectedTemplate is null)"
+                IsLoading="@Submitting"
+                OnClick="OnSubmitClicked">
+            开始构建
+        </Button>
+    </div>
+
+    <!-- 构建任务列表 -->
+    <div class="flex min-h-0 flex-1 flex-col overflow-hidden p-3">
+        <div class="mb-2 flex shrink-0 items-center justify-between">
+            <text class="text-xs font-semibold text-secondary">@($"构建任务 ({Store.BuildJobs.Value.Count})")</text>
+            <Button Variant="@ButtonVariant.Ghost" Size="@ControlSize.Small" OnClick="OnRefreshClicked">刷新</Button>
+        </div>
+
+        @if (Store.BuildJobs.Value.Count == 0)
+        {
+            <div class="flex flex-1 items-center justify-center rounded-panel border border-border-subtle p-4">
+                <text class="text-xs text-muted">暂无构建任务</text>
+            </div>
+        }
+        else
+        {
+            <div class="flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto">
+                @foreach (var job in Store.BuildJobs.Value)
+                {
+                    <div @key="job.Id"
+                         class="@GetJobCardClass(job.Id)"
+                         @onclick="() => OnSelectJob(job.Id)">
+                        <div class="flex items-center justify-between gap-2">
+                            <text class="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">@job.Id</text>
+                            <Badge Variant="@GetStatusBadge(job.Status)">@StatusDisplay.Label(job.Status)</Badge>
+                        </div>
+                        <text class="truncate font-mono text-xs text-muted">@($"{job.Arch.ToUpperInvariant()} · $ {job.Command}")</text>
+                        <div class="flex items-center justify-between gap-2">
+                            <text class="font-mono text-xs text-secondary">
+                                @($"耗时 {StatusDisplay.FormatDuration(job.StartedAt, job.FinishedAt, Now)} · 产物 {job.ArtifactCount}")
+                            </text>
+                            @if (StatusDisplay.IsActive(job.Status))
+                            {
+                                <Button Variant="@ButtonVariant.Danger"
+                                        Size="@ControlSize.Small"
+                                        Disabled="@Store.CancellingJobIds.Value.ContainsKey(job.Id)"
+                                        OnClick="e => CancelJob(job.Id)">
+                                    取消
+                                </Button>
+                            }
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+    </div>
+</div>
+
+@code {
+    public WorkspaceStore Store { get; set; } = null!;
+
+    [State] private string _selectedArch = "arm64";
+    [State] private string _selectedTemplateId = string.Empty;
+    [State] private string _command = string.Empty;
+    [State] private string _sourcePath = string.Empty;
+    [State] private double _cpuCores = 2;
+    [State] private double _memoryMb = 2048;
+    [State] private bool _submitting;
+    [State] private string _formError = string.Empty;
+    [State] private DateTimeOffset _now = DateTimeOffset.UtcNow;
+    private System.Threading.Timer? _durationTimer;
+
+    protected override void OnMount()
+    {
+        _durationTimer = new System.Threading.Timer(_ =>
+        {
+            if (Store.BuildJobs.Peek().Any(j => StatusDisplay.IsActive(j.Status)))
+            {
+                Store.PostToUi(() => Now = DateTimeOffset.UtcNow);
+            }
+        }, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+    }
+
+    protected override void OnUnmount()
+    {
+        _durationTimer?.Dispose();
+        _durationTimer = null;
+    }
+
+    private IReadOnlyList<ImageTemplateDto> UserTemplates =>
+        Store.Templates.Value.Where(t => t.Mode == RuntimeMode.UserModeBuild && t.IsEnabled).ToList();
+
+    private IReadOnlyList<string> AvailableArchs =>
+        UserTemplates.Select(t => t.Arch).Distinct().ToList();
+
+    private string EffectiveArch
+    {
+        get
+        {
+            var archs = AvailableArchs;
+            if (archs.Count == 0) return SelectedArch;
+            return archs.Contains(SelectedArch) ? SelectedArch : archs[0];
+        }
+    }
+
+    private IReadOnlyList<SelectOption> ArchOptions =>
+        AvailableArchs.Select(a => new SelectOption(a, a.ToUpperInvariant())).ToList();
+
+    private IReadOnlyList<ImageTemplateDto> FilteredTemplates =>
+        UserTemplates.Where(t => t.Arch == EffectiveArch).ToList();
+
+    private IReadOnlyList<SelectOption> TemplateOptions =>
+        FilteredTemplates.Select(t => new SelectOption(t.Id, $"{t.OsName} {t.OsVersion}", t.ImageRef)).ToList();
+
+    private ImageTemplateDto? SelectedTemplate
+    {
+        get
+        {
+            var list = FilteredTemplates;
+            if (list.Count == 0) return null;
+            return list.FirstOrDefault(t => t.Id == SelectedTemplateId) ?? list[0];
+        }
+    }
+
+    private void OnArchChanged(string value)
+    {
+        SelectedArch = value;
+        if (FilteredTemplates.FirstOrDefault() is { } first)
+        {
+            SelectedTemplateId = first.Id;
+            CpuCores = first.DefaultCpu;
+            MemoryMb = first.DefaultMemoryMb;
+        }
+    }
+
+    private void OnTemplateChanged(string value)
+    {
+        SelectedTemplateId = value;
+        if (SelectedTemplate is { } tpl)
+        {
+            CpuCores = tpl.DefaultCpu;
+            MemoryMb = tpl.DefaultMemoryMb;
+        }
+    }
+
+    private void OnBrowseFolder(PointerEvent e) => _ = BrowseFolderAsync();
+
+    private async Task BrowseFolderAsync()
+    {
+        var result = await Platform.Files.PickFolderAsync(new AwAUI.Platform.FilePickerOptions
+        {
+            Title = "选择宿主机源码目录"
+        });
+        if (result.Status == AwAUI.Platform.PickerStatus.Ok && result.Value is { } folder)
+        {
+            Store.PostToUi(() => SourcePath = folder.Path);
+        }
+    }
+
+    private void OnSubmitClicked(PointerEvent e) => _ = SubmitBuildAsync();
+
+    private async Task SubmitBuildAsync()
+    {
+        FormError = string.Empty;
+        if (SelectedTemplate is not { } tpl)
+        {
+            FormError = "请先选择构建模板";
+            return;
+        }
+        var cmd = Command.Trim();
+        if (string.IsNullOrEmpty(cmd))
+        {
+            FormError = "请输入构建脚本或命令";
+            return;
+        }
+
+        Store.PostToUi(() => Submitting = true);
+        try
+        {
+            var job = await Store.Api.CreateBuildAsync(new CreateBuildJobRequest(
+                tpl.Id,
+                cmd,
+                string.IsNullOrWhiteSpace(SourcePath) ? null : SourcePath.Trim(),
+                (int)Math.Clamp(Math.Round(CpuCores), 1, 64),
+                (long)Math.Clamp(Math.Round(MemoryMb), 256, 1048576)));
+            Store.UpsertBuildJob(job);
+            Store.NotifySuccess("构建任务已提交", job.Id);
+            await Store.OpenBuildJobLogAsync(job.Id);
+        }
+        catch (Exception ex)
+        {
+            Store.PostToUi(() => FormError = ex.Message);
+            Store.NotifyError("提交构建失败", ex.Message);
+        }
+        finally
+        {
+            Store.PostToUi(() => Submitting = false);
+        }
+    }
+
+    private void OnSelectJob(string jobId) => _ = Store.OpenBuildJobLogAsync(jobId);
+    private void OnRefreshClicked(PointerEvent e) => _ = Store.RefreshBuildJobsAsync();
+    private void CancelJob(string jobId) => _ = CancelJobAsync(jobId);
+
+    private async Task CancelJobAsync(string jobId)
+    {
+        Store.SetJobCancelling(jobId, true);
+        try
+        {
+            await Store.Api.CancelBuildAsync(jobId);
+            Store.NotifyInfo("已发送取消构建请求", jobId);
+            await Store.RefreshBuildJobsAsync();
+        }
+        catch (Exception ex) { Store.NotifyError("取消构建失败", ex.Message); }
+        finally { Store.SetJobCancelling(jobId, false); }
+    }
+
+    private string GetJobCardClass(string id) =>
+        Store.ActiveJobId.Value == id
+            ? "flex flex-col gap-1 rounded-panel border border-accent bg-accent-subtle p-2.5 cursor-pointer"
+            : "flex flex-col gap-1 rounded-panel border border-border bg-surface-raised p-2.5 cursor-pointer";
+
+    private static BadgeVariant GetStatusBadge(BuildJobStatus status) => status switch
+    {
+        BuildJobStatus.Running => BadgeVariant.Accent,
+        BuildJobStatus.Pending => BadgeVariant.Warning,
+        BuildJobStatus.Succeeded => BadgeVariant.Success,
+        BuildJobStatus.Failed => BadgeVariant.Danger,
+        _ => BadgeVariant.Secondary
+    };
+}

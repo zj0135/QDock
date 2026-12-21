@@ -2,7 +2,11 @@
   <Folder Name="/src/">
     <Project Path="src/QDock.Api/QDock.Api.csproj" />
     <Project Path="src/QDock.Core/QDock.Core.csproj" />
+    <Project Path="src/QDock.Desktop/QDock.Desktop.csproj" />
     <Project Path="src/QDock.Runtime/QDock.Runtime.csproj" />
     <Project Path="src/QDock.Worker/QDock.Worker.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/QDock.Desktop.Tests/QDock.Desktop.Tests.csproj" />
   </Folder>
 </Solution>

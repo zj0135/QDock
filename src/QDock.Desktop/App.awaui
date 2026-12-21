@@ -1,0 +1,227 @@
+@using QDock.Desktop.Components
+
+<div class="relative flex h-full w-full flex-col overflow-hidden bg-background text-foreground"
+     @onpointermove="OnSplitterMove"
+     @onpointerup="OnSplitterUp">
+    <!-- 一体化窗口标题栏与状态栏（ExtendClientArea，跟随深/浅色主题） -->
+    <div class="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border bg-surface pl-3.5 pr-1 pt-1 select-none"
+         data-window-region="caption"
+         style="@TitleBarPaddingStyle">
+        <div class="flex min-w-0 shrink-0 items-center">
+            <text class="text-sm font-semibold tracking-tight text-foreground">QDock</text>
+        </div>
+
+        <!-- 空白拖拽区（双击最大化/还原，拖拽移动窗口） -->
+        <div class="h-full min-w-4 flex-1" data-window-region="caption"></div>
+
+        <div class="flex shrink-0 items-center gap-2" data-window-region="client">
+            @if (Store.HostMetrics.Value is { } m)
+            {
+                <div class="flex shrink-0 items-center gap-2.5 rounded-control border border-border bg-surface-muted px-2.5 py-1">
+                    <text class="shrink-0 font-mono text-xs text-secondary">@($"CPU {m.CpuUsage:F1}%")</text>
+                    <text class="shrink-0 font-mono text-xs text-muted">@FormatMemSummary(m)</text>
+                </div>
+            }
+
+            <div class="flex shrink-0 items-center gap-1.5">
+                <Badge Variant="@ConnectionBadgeVariant" ShowDot="true">@ConnectionBadgeLabel</Badge>
+                <Badge Variant="@DockerBadgeVariant" ShowDot="true">@DockerBadgeLabel</Badge>
+            </div>
+
+            <div class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-control text-secondary hover:bg-surface-muted hover:text-foreground"
+                 aria-label="@(_isDark.Value ? "切换到浅色主题" : "切换到深色主题")"
+                 @onclick="ToggleTheme">
+                <AwAUI.UI.Svg Document="@ThemeGlyph" Width="14f" Height="14f" Class="pointer-events-none" />
+            </div>
+
+            <div class="@RefreshButtonClass"
+                 aria-label="刷新"
+                 @onclick="OnRefreshClicked">
+                <AwAUI.UI.Svg Document="@ArcIcons.RefreshCw" Width="14f" Height="14f" Class="pointer-events-none" />
+            </div>
+        </div>
+
+        @if (!OperatingSystem.IsMacOS())
+        {
+            <div class="ml-1 flex h-full shrink-0 items-center gap-0.5">
+                <div class="flex h-8 w-10 cursor-pointer items-center justify-center rounded-control text-secondary hover:bg-surface-muted hover:text-foreground"
+                     data-window-region="minimize"
+                     aria-label="最小化"
+                     @onclick="OnMinimizeWindow">
+                    <AwAUI.UI.Svg Document="@ArcIcons.Minus" Width="13f" Height="13f" Class="pointer-events-none" />
+                </div>
+                <div class="flex h-8 w-10 cursor-pointer items-center justify-center rounded-control text-secondary hover:bg-surface-muted hover:text-foreground"
+                     data-window-region="maximize"
+                     aria-label="最大化或还原"
+                     @onclick="OnToggleMaximizeWindow">
+                    <AwAUI.UI.Svg Document="@MaximizeGlyph" Width="12f" Height="12f" Class="pointer-events-none" />
+                </div>
+                <div class="flex h-8 w-10 cursor-pointer items-center justify-center rounded-control text-secondary hover:bg-danger hover:text-white"
+                     data-window-region="close"
+                     aria-label="关闭"
+                     @onclick="OnCloseWindow">
+                    <AwAUI.UI.Svg Document="@ArcIcons.X" Width="13f" Height="13f" Class="pointer-events-none" />
+                </div>
+            </div>
+        }
+    </div>
+
+    @if (Store.ErrorMessage.Value is { } err)
+    {
+        <div class="shrink-0 border-b border-border px-4 py-2">
+            <Alert Tone="@AlertTone.Danger"
+                   Title="请求异常"
+                   Description="@err"
+                   Dismissible="true"
+                   OnDismiss="ClearError" />
+        </div>
+    }
+
+    <!-- 主体固定双栏工作区（无自由拖拽停靠，防止页面丢失；左侧宽度限制 360~560px） -->
+    @if (Store.BackendState.Value == BackendHostState.Ready)
+    {
+        <div class="flex min-h-0 flex-1 w-full flex-row overflow-hidden p-2">
+            <!-- 左侧固定标签面板 -->
+            <div class="flex h-full min-h-0 shrink-0 flex-col overflow-hidden rounded-panel border border-border bg-surface"
+                 style="@($"width: {SidebarWidth:F0}px; min-width: 360px; max-width: 560px;")">
+                <div class="flex h-9 shrink-0 items-stretch gap-1 border-b border-border bg-surface-muted px-2">
+                    <div class="@GetTabClass(Store.ActiveLeftPane.Value == WorkspaceStore.PaneInstances)"
+                         @onclick="() => Store.ActivatePane(WorkspaceStore.PaneInstances)">
+                        <text class="text-xs font-medium">实例</text>
+                    </div>
+                    <div class="@GetTabClass(Store.ActiveLeftPane.Value == WorkspaceStore.PaneBuilds)"
+                         @onclick="() => Store.ActivatePane(WorkspaceStore.PaneBuilds)">
+                        <text class="text-xs font-medium">一键打包</text>
+                    </div>
+                    <div class="@GetTabClass(Store.ActiveLeftPane.Value == WorkspaceStore.PaneArtifacts)"
+                         @onclick="() => Store.ActivatePane(WorkspaceStore.PaneArtifacts)">
+                        <text class="text-xs font-medium">产物台账</text>
+                    </div>
+                </div>
+
+                <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+                    @if (Store.ActiveLeftPane.Value == WorkspaceStore.PaneBuilds)
+                    {
+                        <BuildPanel Store="@Store" />
+                    }
+                    else if (Store.ActiveLeftPane.Value == WorkspaceStore.PaneArtifacts)
+                    {
+                        <ArtifactsPanel Store="@Store" />
+                    }
+                    else
+                    {
+                        <InstancesPanel Store="@Store" />
+                    }
+                </div>
+            </div>
+
+            <!-- 仅用于调整左侧栏宽度的受限分隔条 -->
+            <div class="flex w-2 shrink-0 cursor-col-resize items-center justify-center"
+                 @onpointerdown="OnSplitterDown">
+                <div class="@(_resizingSidebar ? "h-12 w-0.5 rounded-pill bg-accent" : "h-8 w-0.5 rounded-pill bg-border-strong")"></div>
+            </div>
+
+            <!-- 右侧主工作区 -->
+            <div class="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-panel border border-border bg-surface">
+                <div class="flex h-9 shrink-0 items-stretch gap-1 border-b border-border bg-surface-muted px-2">
+                    <div class="@GetTabClass(Store.ActiveRightPane.Value == WorkspaceStore.PaneTerminal)"
+                         @onclick="() => Store.ActivatePane(WorkspaceStore.PaneTerminal)">
+                        <text class="text-xs font-medium">交互终端</text>
+                    </div>
+                    <div class="@GetTabClass(Store.ActiveRightPane.Value == WorkspaceStore.PaneDesktop)"
+                         @onclick="() => Store.ActivatePane(WorkspaceStore.PaneDesktop)">
+                        <text class="text-xs font-medium">桌面</text>
+                    </div>
+                    <div class="@GetTabClass(Store.ActiveRightPane.Value == WorkspaceStore.PaneBuildLog)"
+                         @onclick="() => Store.ActivatePane(WorkspaceStore.PaneBuildLog)">
+                        <text class="text-xs font-medium">构建日志</text>
+                    </div>
+                </div>
+
+                <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+                    @if (Store.ActiveRightPane.Value == WorkspaceStore.PaneDesktop)
+                    {
+                        <DesktopPanel Store="@Store" Session="@_desktopSession" />
+                    }
+                    else if (Store.ActiveRightPane.Value == WorkspaceStore.PaneBuildLog)
+                    {
+                        <BuildLogPanel Store="@Store" />
+                    }
+                    else
+                    {
+                        <TerminalPanel Store="@Store" Session="@_terminalSession" />
+                    }
+                </div>
+            </div>
+        </div>
+    }
+    else
+    {
+        <div class="flex min-h-0 flex-1 flex-col items-center justify-center p-8">
+            <Card Class="w-full max-w-xl" Elevated="true">
+                <CardHeader>
+                    <CardTitle>
+                        @(Store.BackendState.Value == BackendHostState.Failed ? "后端启动失败" : "正在启动 QDock")
+                    </CardTitle>
+                    <CardDescription>@Store.BackendStatusText.Value</CardDescription>
+                </CardHeader>
+                <CardContent Class="flex flex-col gap-3">
+                    @if (Store.BackendState.Value == BackendHostState.Starting)
+                    {
+                        <Progress Indeterminate="true" />
+                    }
+                    else if (Store.BackendError.Value is { } backendErr)
+                    {
+                        <Alert Tone="@AlertTone.Danger" Description="@backendErr" />
+                    }
+
+                    @if (Store.BackendLogs.Value.Count > 0)
+                    {
+                        <div class="flex h-52 flex-col overflow-hidden rounded-panel border border-border bg-background p-2">
+                            <VirtualLogView Lines="@Store.BackendLogs.Value" AutoScroll="true" />
+                        </div>
+                    }
+                </CardContent>
+                @if (Store.BackendState.Value == BackendHostState.Failed)
+                {
+                    <CardFooter Class="justify-end">
+                        <Button Variant="@ButtonVariant.Primary" Size="@ControlSize.Small" OnClick="RetryStartBackend">
+                            重试
+                        </Button>
+                    </CardFooter>
+                }
+            </Card>
+        </div>
+    }
+
+    <!-- 远程或 Token 失效时的认证对话框 -->
+    <Dialog Open="@Store.TokenDialogOpen.Value" OnOpenChange="OnTokenDialogOpenChange">
+        <DialogContent Class="w-full max-w-md" ShowCloseButton="true">
+            <DialogHeader>
+                <DialogTitle>会话 Token</DialogTitle>
+                <DialogDescription>请输入目标后端的会话 Token。</DialogDescription>
+            </DialogHeader>
+
+            <div class="flex flex-col gap-2 py-2">
+                <Input Value="@_tokenInput.Value"
+                       ValueChanged="v => _tokenInput.Value = v"
+                       Placeholder="粘贴会话 Token" />
+                @if (!string.IsNullOrEmpty(Store.TokenDialogError.Value))
+                {
+                    <Alert Tone="@AlertTone.Danger" Description="@Store.TokenDialogError.Value" />
+                }
+            </div>
+
+            <DialogFooter>
+                <Button Variant="@ButtonVariant.Secondary" Size="@ControlSize.Small" OnClick="OnCloseTokenDialog">
+                    取消
+                </Button>
+                <Button Variant="@ButtonVariant.Primary" Size="@ControlSize.Small" OnClick="OnSubmitToken">
+                    确认
+                </Button>
+            </DialogFooter>
+        </DialogContent>
+    </Dialog>
+
+    <ToastStack Store="@Store.Toasts" Position="@ToastPosition.BottomRight" />
+</div>

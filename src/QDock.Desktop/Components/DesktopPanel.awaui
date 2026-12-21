@@ -1,0 +1,333 @@
+@using AwAUI.WebView
+@using QDock.Desktop.Components
+
+<div class="flex h-full min-h-0 w-full flex-col overflow-hidden bg-background">
+    @if (ActiveDesktopInstance is not { } inst)
+    {
+        <div class="flex flex-1 flex-col items-center justify-center p-8">
+            <text class="text-sm text-muted">未选择桌面实例</text>
+        </div>
+    }
+    else
+    {
+        <!-- 桌面工具栏（纯 AwA.Arc 原生控件） -->
+        <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-3 py-1.5">
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+                <Badge Variant="@ConnBadgeVariant" ShowDot="true">@ConnBadgeText</Badge>
+                <text class="truncate font-mono text-xs text-secondary">@($"/ws/vnc/{inst.Id}")</text>
+                <Badge Variant="@BadgeVariant.Outline">@inst.Arch.ToUpperInvariant()</Badge>
+                <Badge Variant="@InstanceStatusBadge(inst.Status)">@StatusDisplay.Label(inst.Status)</Badge>
+                @if (!string.IsNullOrEmpty(Session.DesktopName.Value))
+                {
+                    <Badge Variant="@BadgeVariant.Secondary">@Session.DesktopName.Value</Badge>
+                }
+            </div>
+
+            <div class="flex flex-wrap items-center gap-1.5">
+                <Button Variant="@(ActivePanel == "create" ? ButtonVariant.Primary : ButtonVariant.Secondary)"
+                        Size="@ControlSize.Small"
+                        Disabled="@(inst.Status != InstanceStatus.Running || SnapshotBusy)"
+                        OnClick="ToggleCreateSnapshot">
+                    创建快照
+                </Button>
+                <Button Variant="@(ActivePanel == "list" ? ButtonVariant.Primary : ButtonVariant.Secondary)"
+                        Size="@ControlSize.Small"
+                        OnClick="ToggleSnapshotList">
+                    @($"快照 ({Snapshots.Count})")
+                </Button>
+                <Button Variant="@ButtonVariant.Danger"
+                        Size="@ControlSize.Small"
+                        Disabled="@(inst.Status is not (InstanceStatus.Stopped or InstanceStatus.Error) || SnapshotBusy)"
+                        OnClick="ToggleResetPanel">
+                    重置差分盘
+                </Button>
+                <Button Variant="@ButtonVariant.Secondary"
+                        Size="@ControlSize.Small"
+                        Disabled="@(inst.Status != InstanceStatus.Running || Session.ConnState.Value != DesktopConnState.Connected)"
+                        OnClick="OnCtrlAltDel">
+                    Ctrl+Alt+Del
+                </Button>
+                <Button Variant="@(SerialOpen ? ButtonVariant.Primary : ButtonVariant.Secondary)"
+                        Size="@ControlSize.Small"
+                        OnClick="ToggleSerialDrawer">
+                    @(SerialOpen ? "折叠串口日志" : $"串口日志 ({CurrentSerialLines.Count})")
+                </Button>
+                <Button Variant="@ButtonVariant.Secondary"
+                        Size="@ControlSize.Small"
+                        Disabled="@(inst.Status is not (InstanceStatus.Starting or InstanceStatus.Running))"
+                        OnClick="OnReconnectClicked">
+                    重连桌面
+                </Button>
+            </div>
+        </div>
+
+        @if (Session.ConnError.Value is { } connErr)
+        {
+            <div class="shrink-0 border-b border-border px-3 py-1.5">
+                <Alert Tone="@AlertTone.Warning" Title="桌面连接提示" Description="@connErr" />
+            </div>
+        }
+
+        <!-- 快照创建面板 -->
+        @if (ActivePanel == "create")
+        {
+            <div class="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface-raised px-3 py-2">
+                <Input Class="w-48"
+                       Value="@SnapshotName"
+                       ValueChanged="v => SnapshotName = v"
+                       Size="@ControlSize.Small"
+                       Placeholder="快照名称（如 clean-v1）" />
+                <Input Class="min-w-48 flex-1"
+                       Value="@SnapshotDesc"
+                       ValueChanged="v => SnapshotDesc = v"
+                       Size="@ControlSize.Small"
+                       Placeholder="备注描述（可选）" />
+                <Button Variant="@ButtonVariant.Primary"
+                        Size="@ControlSize.Small"
+                        IsLoading="@SnapshotBusy"
+                        Disabled="@string.IsNullOrWhiteSpace(SnapshotName)"
+                        OnClick="OnCreateSnapshotSubmit">
+                    确认创建
+                </Button>
+                <Button Variant="@ButtonVariant.Ghost" Size="@ControlSize.Small" OnClick="ClosePanel">取消</Button>
+            </div>
+        }
+
+        <!-- 快照列表与回滚 -->
+        @if (ActivePanel == "list")
+        {
+            <div class="flex max-h-48 shrink-0 flex-col gap-1.5 overflow-y-auto border-b border-border bg-surface-raised px-3 py-2">
+                <div class="flex items-center justify-between">
+                    <text class="text-xs font-semibold text-secondary">@($"实例快照列表 ({Snapshots.Count})")</text>
+                    <Button Variant="@ButtonVariant.Ghost" Size="@ControlSize.Small" OnClick="ClosePanel">关闭</Button>
+                </div>
+                @if (Snapshots.Count == 0)
+                {
+                    <text class="text-xs text-muted">暂无快照记录。</text>
+                }
+                else
+                {
+                    @foreach (var snap in Snapshots)
+                    {
+                        <div @key="snap.Id" class="flex items-center justify-between gap-2 rounded-control border border-border bg-surface px-2.5 py-1.5">
+                            <div class="flex min-w-0 flex-1 flex-col">
+                                <text class="font-mono text-xs font-medium text-foreground">@snap.SnapshotName</text>
+                                @if (!string.IsNullOrEmpty(snap.Description))
+                                {
+                                    <text class="truncate text-xs text-muted">@snap.Description</text>
+                                }
+                            </div>
+                            <Button Variant="@ButtonVariant.Secondary"
+                                    Size="@ControlSize.Small"
+                                    Disabled="@(inst.Status != InstanceStatus.Running || SnapshotBusy)"
+                                    OnClick="e => RollbackSnapshot(inst.Id, snap.SnapshotName)">
+                                回滚
+                            </Button>
+                        </div>
+                    }
+                }
+            </div>
+        }
+
+        <!-- 重置差分盘确认 -->
+        @if (ActivePanel == "reset")
+        {
+            <div class="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-danger-subtle px-3 py-2">
+                <text class="text-xs text-foreground">将删除差分盘与历史快照并重新派生。</text>
+                <div class="flex shrink-0 items-center gap-1.5">
+                    <Button Variant="@ButtonVariant.Danger"
+                            Size="@ControlSize.Small"
+                            IsLoading="@SnapshotBusy"
+                            OnClick="OnConfirmResetOverlay">
+                        确认重置
+                    </Button>
+                    <Button Variant="@ButtonVariant.Ghost" Size="@ControlSize.Small" OnClick="ClosePanel">取消</Button>
+                </div>
+            </div>
+        }
+
+        <!-- noVNC WebView 视口（父容器必须为 flex flex-col，否则替换元素 height:100% 会坍缩为 0px；开启 AutoFreezeOnOverlay 防止弹窗/下拉菜单穿模） -->
+        <div class="flex min-h-0 flex-1 w-full flex-col overflow-hidden bg-background">
+            <WebView Controller="@Session.Controller"
+                     AutoFreezeOnOverlay="true"
+                     Style="flex: 1; width: 100%; height: 100%; min-height: 0;" />
+        </div>
+
+        <!-- 可折叠串口引导日志抽屉 -->
+        @if (SerialOpen)
+        {
+            <div class="flex h-44 shrink-0 flex-col overflow-hidden border-t border-border bg-background">
+                <div class="flex shrink-0 items-center justify-between border-b border-border bg-surface px-3 py-1">
+                    <text class="text-xs font-medium text-secondary">@($"串口日志 · {CurrentSerialLines.Count} 行")</text>
+                    <Button Variant="@ButtonVariant.Ghost" Size="@ControlSize.Small" OnClick="ToggleSerialDrawer">收起</Button>
+                </div>
+                <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+                    <VirtualLogView Lines="@CurrentSerialLines"
+                                    AutoScroll="true"
+                                    EmptyText="等待串口输出..." />
+                </div>
+            </div>
+        }
+    }
+</div>
+
+@code {
+    public WorkspaceStore Store { get; set; } = null!;
+    public DesktopHostSession Session { get; set; } = null!;
+
+    [State] private string _activePanel = "none";
+    [State] private bool _serialOpen;
+    [State] private bool _snapshotBusy;
+    [State] private string _snapshotName = string.Empty;
+    [State] private string _snapshotDesc = string.Empty;
+    [State] private IReadOnlyList<InstanceSnapshotDto> _snapshots = [];
+    private string? _loadedSnapshotsForId;
+
+    private InstanceDto? ActiveDesktopInstance
+    {
+        get
+        {
+            var id = Store.ActiveInstanceId.Value;
+            if (id is null) return null;
+            var inst = Store.Instances.Value.FirstOrDefault(i => i.Id == id && i.Mode == RuntimeMode.SystemModeDesktop);
+            if (inst is not null)
+            {
+                Session.EnsureConnected(inst);
+                if (_loadedSnapshotsForId != inst.Id)
+                {
+                    _loadedSnapshotsForId = inst.Id;
+                    _ = LoadSnapshotsAsync(inst.Id);
+                }
+            }
+            return inst;
+        }
+    }
+
+    private IReadOnlyList<string> CurrentSerialLines =>
+        Store.ActiveInstanceId.Value is { } id && Store.SerialLogBuffers.Value.TryGetValue(id, out var buf)
+            ? buf.Lines
+            : [];
+
+    private BadgeVariant ConnBadgeVariant => Session.ConnState.Value switch
+    {
+        DesktopConnState.Connected => BadgeVariant.Success,
+        DesktopConnState.Connecting => BadgeVariant.Warning,
+        DesktopConnState.Error => BadgeVariant.Danger,
+        _ => BadgeVariant.Secondary
+    };
+
+    private string ConnBadgeText => Session.ConnState.Value switch
+    {
+        DesktopConnState.Connected => ActiveDesktopInstance?.Status == InstanceStatus.Running ? "已连接" : "只读预览",
+        DesktopConnState.Connecting => "连接中",
+        DesktopConnState.Error => "连接异常",
+        _ => "未连接"
+    };
+
+    private static BadgeVariant InstanceStatusBadge(InstanceStatus status) => status switch
+    {
+        InstanceStatus.Running => BadgeVariant.Success,
+        InstanceStatus.Starting => BadgeVariant.Warning,
+        InstanceStatus.Error => BadgeVariant.Danger,
+        _ => BadgeVariant.Secondary
+    };
+
+    private void ToggleCreateSnapshot(PointerEvent e) => ActivePanel = ActivePanel == "create" ? "none" : "create";
+    private void ToggleResetPanel(PointerEvent e) => ActivePanel = ActivePanel == "reset" ? "none" : "reset";
+    private void ToggleSerialDrawer(PointerEvent e) => SerialOpen = !SerialOpen;
+    private void ClosePanel(PointerEvent e) => ActivePanel = "none";
+    private void OnCtrlAltDel(PointerEvent e) => Session.SendCtrlAltDel();
+
+    private void ToggleSnapshotList(PointerEvent e)
+    {
+        if (ActivePanel == "list")
+        {
+            ActivePanel = "none";
+            return;
+        }
+        ActivePanel = "list";
+        if (ActiveDesktopInstance is { } inst) _ = LoadSnapshotsAsync(inst.Id);
+    }
+
+    private void OnReconnectClicked(PointerEvent e)
+    {
+        if (ActiveDesktopInstance is { } inst)
+        {
+            Session.Connect(inst.Id, inst.Status != InstanceStatus.Running);
+        }
+    }
+
+    private async Task LoadSnapshotsAsync(string instanceId)
+    {
+        try
+        {
+            var list = await Store.Api.GetSnapshotsAsync(instanceId);
+            Store.PostToUi(() => Snapshots = list);
+        }
+        catch
+        {
+            // 实例切换期间忽略瞬时错误
+        }
+    }
+
+    private void OnCreateSnapshotSubmit(PointerEvent e) => _ = CreateSnapshotAsync();
+    private void RollbackSnapshot(string instanceId, string snapshotName) => _ = RollbackSnapshotAsync(instanceId, snapshotName);
+    private void OnConfirmResetOverlay(PointerEvent e) => _ = ResetOverlayAsync();
+
+    private async Task CreateSnapshotAsync()
+    {
+        if (ActiveDesktopInstance is not { } inst) return;
+        var name = SnapshotName.Trim();
+        if (string.IsNullOrEmpty(name)) return;
+
+        Store.PostToUi(() => SnapshotBusy = true);
+        try
+        {
+            await Store.Api.CreateSnapshotAsync(inst.Id, new CreateSnapshotRequest(
+                name,
+                string.IsNullOrWhiteSpace(SnapshotDesc) ? null : SnapshotDesc.Trim()));
+            Store.PostToUi(() =>
+            {
+                SnapshotName = string.Empty;
+                SnapshotDesc = string.Empty;
+                ActivePanel = "list";
+            });
+            Store.NotifySuccess($"快照已创建：{name}", inst.Name);
+            await LoadSnapshotsAsync(inst.Id);
+        }
+        catch (Exception ex) { Store.NotifyError("创建快照失败", ex.Message); }
+        finally { Store.PostToUi(() => SnapshotBusy = false); }
+    }
+
+    private async Task RollbackSnapshotAsync(string instanceId, string snapshotName)
+    {
+        Store.PostToUi(() => SnapshotBusy = true);
+        try
+        {
+            var res = await Store.Api.RollbackSnapshotAsync(instanceId, snapshotName);
+            Store.UpsertInstance(res.Instance);
+            Store.NotifySuccess($"已回滚至快照：{snapshotName}", res.Message);
+        }
+        catch (Exception ex) { Store.NotifyError("回滚快照失败", ex.Message); }
+        finally { Store.PostToUi(() => SnapshotBusy = false); }
+    }
+
+    private async Task ResetOverlayAsync()
+    {
+        if (ActiveDesktopInstance is not { } inst) return;
+        Store.PostToUi(() => SnapshotBusy = true);
+        try
+        {
+            var res = await Store.Api.ResetInstanceAsync(inst.Id);
+            Store.UpsertInstance(res.Instance);
+            Store.PostToUi(() =>
+            {
+                Snapshots = [];
+                ActivePanel = "none";
+            });
+            Store.NotifySuccess("已重置差分盘", res.Message);
+        }
+        catch (Exception ex) { Store.NotifyError("重置差分盘失败", ex.Message); }
+        finally { Store.PostToUi(() => SnapshotBusy = false); }
+    }
+}

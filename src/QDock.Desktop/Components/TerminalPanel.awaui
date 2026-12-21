@@ -1,0 +1,97 @@
+<div class="flex h-full min-h-0 w-full flex-col overflow-hidden bg-background">
+    @if (ActiveInstance is not { } inst)
+    {
+        <div class="flex flex-1 flex-col items-center justify-center p-8">
+            <text class="text-sm text-muted">未选择运行中的实例</text>
+        </div>
+    }
+    else if (inst.Status != InstanceStatus.Running)
+    {
+        <div class="flex flex-1 flex-col items-center justify-center gap-3 p-8">
+            <Badge Variant="@(inst.Status == InstanceStatus.Starting ? BadgeVariant.Warning : BadgeVariant.Secondary)">
+                @StatusDisplay.Label(inst.Status)
+            </Badge>
+            <text class="text-sm font-medium text-foreground">@inst.Name</text>
+            @if (inst.Mode == RuntimeMode.SystemModeDesktop && inst.Status == InstanceStatus.Starting)
+            {
+                <text class="text-xs text-muted">等待 SSH 就绪</text>
+                <Button Variant="@ButtonVariant.Secondary" Size="@ControlSize.Small" OnClick="OpenDesktopPane">
+                    查看桌面
+                </Button>
+            }
+        </div>
+    }
+    else
+    {
+        <div class="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-3 py-1.5">
+            <div class="flex min-w-0 items-center gap-2">
+                <Badge Variant="@ConnBadgeVariant" ShowDot="true">@ConnBadgeText</Badge>
+                <text class="truncate font-mono text-xs text-secondary">@($"/ws/tty/{inst.Id}")</text>
+                <Badge Variant="@BadgeVariant.Outline">@inst.Arch.ToUpperInvariant()</Badge>
+                <Badge Variant="@(inst.Mode == RuntimeMode.SystemModeDesktop ? BadgeVariant.Success : BadgeVariant.Secondary)">
+                    @(inst.Mode == RuntimeMode.SystemModeDesktop ? "桌面 SSH" : "容器 Exec")
+                </Badge>
+            </div>
+            <Button Variant="@ButtonVariant.Secondary" Size="@ControlSize.Small" OnClick="OnReconnectClicked">
+                重连终端
+            </Button>
+        </div>
+
+        <div class="min-h-0 flex-1 w-full overflow-hidden">
+            <TerminalView Backend="@Session.Backend"
+                          FillContainer="true"
+                          ShowBorder="false"
+                          ShowHeader="false"
+                          ForwardBackendOutput="true"
+                          FontSize="13f"
+                          OnData="OnTerminalData"
+                          OnViewportSizeChanged="OnViewportSizeChanged" />
+        </div>
+    }
+</div>
+
+@code {
+    public WorkspaceStore Store { get; set; } = null!;
+    public TerminalSession Session { get; set; } = null!;
+
+    private InstanceDto? ActiveInstance
+    {
+        get
+        {
+            var id = Store.ActiveInstanceId.Value;
+            if (id is null) return null;
+            var inst = Store.Instances.Value.FirstOrDefault(i => i.Id == id);
+            if (inst is { Status: InstanceStatus.Running })
+            {
+                Session.EnsureConnected(inst.Id);
+            }
+            return inst;
+        }
+    }
+
+    private BadgeVariant ConnBadgeVariant => Session.ConnState.Value switch
+    {
+        TerminalConnState.Connected => BadgeVariant.Success,
+        TerminalConnState.Connecting => BadgeVariant.Warning,
+        _ => BadgeVariant.Danger
+    };
+
+    private string ConnBadgeText => Session.ConnState.Value switch
+    {
+        TerminalConnState.Connected => "已连接",
+        TerminalConnState.Connecting => "连接中",
+        _ => "未连接"
+    };
+
+    private void OnTerminalData(byte[] bytes) => Session.SendInput(bytes);
+    private void OnViewportSizeChanged(int cols, int rows) => Session.Resize(cols, rows);
+    private void OpenDesktopPane(PointerEvent _) => Store.ActivatePane(WorkspaceStore.PaneDesktop);
+
+    private void OnReconnectClicked(PointerEvent _)
+    {
+        if (ActiveInstance is { Status: InstanceStatus.Running } inst)
+        {
+            Session.Connect(inst.Id);
+        }
+    }
+}

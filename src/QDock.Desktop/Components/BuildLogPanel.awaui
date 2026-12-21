@@ -1,0 +1,126 @@
+@using QDock.Desktop.Components
+
+<div class="flex h-full min-h-0 w-full flex-col overflow-hidden bg-background">
+    @if (ActiveJob is not { } job)
+    {
+        <div class="flex flex-1 flex-col items-center justify-center p-8">
+            <text class="text-sm text-muted">未选择构建任务</text>
+        </div>
+    }
+    else
+    {
+        <div class="shrink-0 border-b border-border bg-surface px-3 py-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex min-w-0 flex-wrap items-center gap-2">
+                    <text class="font-mono text-xs font-semibold text-foreground">@job.Id</text>
+                    <Badge Variant="@BadgeVariant.Outline">@job.Arch.ToUpperInvariant()</Badge>
+                    <Badge Variant="@GetStatusBadge(job.Status)">@StatusDisplay.Label(job.Status)</Badge>
+                    @if (job.ExitCode is { } code)
+                    {
+                        <Badge Variant="@(code == 0 ? BadgeVariant.Success : BadgeVariant.Danger)">@($"exit {code}")</Badge>
+                    }
+                </div>
+
+                <div class="flex items-center gap-1.5">
+                    @if (StatusDisplay.IsActive(job.Status))
+                    {
+                        <Button Variant="@ButtonVariant.Danger"
+                                Size="@ControlSize.Small"
+                                Disabled="@Store.CancellingJobIds.Value.ContainsKey(job.Id)"
+                                OnClick="e => Cancel(job.Id)">
+                            取消构建
+                        </Button>
+                    }
+                    <Button Variant="@ButtonVariant.Secondary" Size="@ControlSize.Small" OnClick="e => Reload(job.Id)">
+                        刷新日志
+                    </Button>
+                    <Button Variant="@ButtonVariant.Secondary" Size="@ControlSize.Small" OnClick="e => Clear(job.Id)">
+                        清空
+                    </Button>
+                    <Button Variant="@(AutoScroll ? ButtonVariant.Primary : ButtonVariant.Ghost)"
+                            Size="@ControlSize.Small"
+                            OnClick="ToggleAutoScroll">
+                        跟随
+                    </Button>
+                </div>
+            </div>
+
+            <div class="mt-1.5 rounded-control bg-background px-2 py-1">
+                <text class="truncate font-mono text-xs text-secondary">@($"$ {job.Command}")</text>
+            </div>
+        </div>
+
+        @if (CurrentBuffer.Truncated)
+        {
+            <div class="shrink-0 border-b border-border px-3 py-1.5">
+                <Alert Tone="@AlertTone.Warning"
+                       Description="@($"已截断早期日志，显示最近 {CurrentBuffer.Lines.Count} 行。")" />
+            </div>
+        }
+
+        <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <VirtualLogView Lines="@CurrentBuffer.Lines"
+                            AutoScroll="@AutoScroll"
+                            EmptyText="等待日志输出..." />
+        </div>
+
+        @if (job.Status == BuildJobStatus.Succeeded && job.ArtifactCount > 0)
+        {
+            <div class="flex shrink-0 items-center justify-between border-t border-border bg-surface px-3 py-2">
+                <text class="text-xs font-medium text-success">@($"构建产物 ({job.ArtifactCount})")</text>
+                <Button Variant="@ButtonVariant.Text" Size="@ControlSize.Small" OnClick="e => ViewArtifacts(job.Id)">
+                    在产物台账中查看
+                </Button>
+            </div>
+        }
+    }
+</div>
+
+@code {
+    public WorkspaceStore Store { get; set; } = null!;
+
+    [State] private bool _autoScroll = true;
+
+    private BuildJobDto? ActiveJob =>
+        Store.ActiveJobId.Value is { } id
+            ? Store.BuildJobs.Value.FirstOrDefault(j => j.Id == id)
+            : null;
+
+    private LogBuffer CurrentBuffer =>
+        Store.ActiveJobId.Value is { } id && Store.BuildLogBuffers.Value.TryGetValue(id, out var buf)
+            ? buf
+            : new LogBuffer([], false, false);
+
+    private void ToggleAutoScroll(PointerEvent e) => AutoScroll = !AutoScroll;
+    private void Reload(string jobId) => _ = Store.LoadBuildLogsAsync(jobId);
+    private void Clear(string jobId) => Store.ClearBuildLogBuffer(jobId);
+    private void Cancel(string jobId) => _ = CancelAsync(jobId);
+
+    private async Task CancelAsync(string jobId)
+    {
+        Store.SetJobCancelling(jobId, true);
+        try
+        {
+            await Store.Api.CancelBuildAsync(jobId);
+            await Store.RefreshBuildJobsAsync();
+        }
+        catch (Exception ex) { Store.NotifyError("取消构建失败", ex.Message); }
+        finally { Store.SetJobCancelling(jobId, false); }
+    }
+
+    private void ViewArtifacts(string jobId)
+    {
+        Store.ArtifactFilterJobId.Value = jobId;
+        _ = Store.RefreshArtifactsAsync();
+        Store.ActivatePane(WorkspaceStore.PaneArtifacts);
+    }
+
+    private static BadgeVariant GetStatusBadge(BuildJobStatus status) => status switch
+    {
+        BuildJobStatus.Running => BadgeVariant.Accent,
+        BuildJobStatus.Pending => BadgeVariant.Warning,
+        BuildJobStatus.Succeeded => BadgeVariant.Success,
+        BuildJobStatus.Failed => BadgeVariant.Danger,
+        _ => BadgeVariant.Secondary
+    };
+}

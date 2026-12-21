@@ -1,0 +1,222 @@
+<div class="flex h-full min-h-0 w-full flex-col overflow-hidden bg-surface">
+    <!-- 紧凑筛选区（适配窄侧栏，无截断无横向滚动条） -->
+    <div class="flex shrink-0 flex-col gap-2 border-b border-border p-3">
+        <div class="flex items-center justify-between gap-2">
+            <text class="text-xs font-semibold text-secondary">@($"产物 ({VisibleArtifacts.Count})")</text>
+            <Button Variant="@ButtonVariant.Ghost" Size="@ControlSize.Small" OnClick="OnRefreshClicked">刷新</Button>
+        </div>
+
+        <Input Class="w-full"
+               Value="@SearchQuery"
+               ValueChanged="v => SearchQuery = v"
+               Size="@ControlSize.Small"
+               Placeholder="搜索产物..." />
+
+        <div class="flex min-w-0 items-center gap-2">
+            <Select Class="min-w-0 flex-1"
+                    Options="@ArchFilterOptions"
+                    Value="@Store.ArtifactFilterArch.Value"
+                    ValueChanged="OnArchFilterChanged"
+                    Size="@ControlSize.Small"
+                    Placeholder="全部架构" />
+            @if (!string.IsNullOrEmpty(Store.ArtifactFilterJobId.Value))
+            {
+                <Button Variant="@ButtonVariant.Secondary" Size="@ControlSize.Small" OnClick="OnClearJobFilter">
+                    @($"{Store.ArtifactFilterJobId.Value} ×")
+                </Button>
+            }
+        </div>
+    </div>
+
+    <!-- 产物列表（无横向滚动条，窄栏自适应） -->
+    <div class="flex min-h-0 flex-1 flex-col overflow-hidden p-3">
+        @if (VisibleArtifacts.Count == 0)
+        {
+            <div class="flex flex-1 items-center justify-center rounded-panel border border-border-subtle p-4">
+                <text class="text-xs text-muted">暂无产物</text>
+            </div>
+        }
+        else
+        {
+            <div class="flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto">
+                @foreach (var art in VisibleArtifacts)
+                {
+                    <div @key="art.Id" class="flex min-w-0 flex-col gap-1.5 rounded-panel border border-border bg-surface-raised p-2.5">
+                        <div class="flex min-w-0 items-center justify-between gap-2">
+                            <text class="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">@art.RelativePath</text>
+                            <Badge Variant="@BadgeVariant.Accent">@art.Arch.ToUpperInvariant()</Badge>
+                        </div>
+
+                        <div class="flex min-w-0 items-center justify-between gap-2">
+                            <text class="truncate font-mono text-xs text-muted">
+                                @($"{StatusDisplay.FormatBytes(art.SizeBytes)} · {art.CreatedAt.LocalDateTime:MM-dd HH:mm}")
+                            </text>
+                            <text class="shrink-0 font-mono text-xs text-muted">@StatusDisplay.ShortSha256(art.Sha256)</text>
+                        </div>
+
+                        <div class="flex min-w-0 flex-wrap items-center justify-between gap-1.5 pt-0.5">
+                            <Button Variant="@ButtonVariant.Text" Size="@ControlSize.Small" OnClick="e => OpenJobLog(art.BuildJobId)">
+                                @art.BuildJobId
+                            </Button>
+                            <div class="flex shrink-0 items-center gap-1">
+                                <Button Variant="@ButtonVariant.Ghost" Size="@ControlSize.Small" OnClick="e => CopySha256(art)">
+                                    SHA
+                                </Button>
+                                <Button Variant="@ButtonVariant.Secondary" Size="@ControlSize.Small" OnClick="e => TestInDesktop(art)">
+                                    桌面
+                                </Button>
+                                <Button Variant="@ButtonVariant.Primary" Size="@ControlSize.Small" OnClick="e => Download(art)">
+                                    下载
+                                </Button>
+                                @if (SavedPaths.TryGetValue(art.Id, out var savedPath) && Platform.Launcher.IsSupported)
+                                {
+                                    <Button Variant="@ButtonVariant.Ghost" Size="@ControlSize.Small" OnClick="e => RevealPath(savedPath)">
+                                        目录
+                                    </Button>
+                                }
+                            </div>
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+    </div>
+</div>
+
+@code {
+    public WorkspaceStore Store { get; set; } = null!;
+
+    [State] private string _searchQuery = string.Empty;
+    [State] private IReadOnlyDictionary<string, string> _savedPaths = new Dictionary<string, string>();
+
+    private IReadOnlyList<SelectOption> ArchFilterOptions
+    {
+        get
+        {
+            var archs = Store.Templates.Value.Select(t => t.Arch)
+                .Concat(Store.Artifacts.Value.Select(a => a.Arch))
+                .Where(a => !string.IsNullOrWhiteSpace(a))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(a => a);
+
+            var list = new List<SelectOption> { new("", "全部架构") };
+            foreach (var a in archs)
+            {
+                list.Add(new SelectOption(a, a.ToUpperInvariant()));
+            }
+            return list;
+        }
+    }
+
+    private IReadOnlyList<ArtifactDto> VisibleArtifacts
+    {
+        get
+        {
+            var q = SearchQuery.Trim();
+            IEnumerable<ArtifactDto> items = Store.Artifacts.Value;
+            if (!string.IsNullOrEmpty(q))
+            {
+                items = items.Where(a =>
+                    a.FileName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    a.RelativePath.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    a.BuildJobId.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    a.Sha256.Contains(q, StringComparison.OrdinalIgnoreCase));
+            }
+            return items.OrderByDescending(a => a.CreatedAt).ToList();
+        }
+    }
+
+    private void OnArchFilterChanged(string value)
+    {
+        Store.ArtifactFilterArch.Value = value;
+        _ = Store.RefreshArtifactsAsync();
+    }
+
+    private void OnClearJobFilter(PointerEvent e)
+    {
+        Store.ArtifactFilterJobId.Value = string.Empty;
+        _ = Store.RefreshArtifactsAsync();
+    }
+
+    private void OnRefreshClicked(PointerEvent e) => _ = Store.RefreshArtifactsAsync();
+    private void OpenJobLog(string jobId) => _ = Store.OpenBuildJobLogAsync(jobId);
+    private void CopySha256(ArtifactDto art) => _ = CopySha256Async(art);
+    private void Download(ArtifactDto art) => _ = DownloadAsync(art);
+    private void RevealPath(string path) => _ = RevealPathAsync(path);
+
+    private void TestInDesktop(ArtifactDto art)
+    {
+        Store.BoundArtifact.Value = new BoundArtifactInfo(art.BuildJobId, art.Arch, art.FileName, art.RelativePath);
+        Store.ActivatePane(WorkspaceStore.PaneInstances);
+        Store.NotifyInfo("已绑定产物", art.FileName);
+    }
+
+    private async Task CopySha256Async(ArtifactDto art)
+    {
+        await Platform.Clipboard.SetTextAsync(art.Sha256);
+        Store.NotifySuccess("已复制 SHA-256", art.FileName);
+    }
+
+    private async Task RevealPathAsync(string path)
+    {
+        if (!Platform.Launcher.IsSupported || string.IsNullOrWhiteSpace(path)) return;
+        try
+        {
+            await Platform.Launcher.RevealAsync(path);
+        }
+        catch (Exception ex)
+        {
+            Store.NotifyError("打开目录失败", ex.Message);
+        }
+    }
+
+    private async Task DownloadAsync(ArtifactDto art)
+    {
+        var result = await Platform.Files.PickSaveFileAsync(new AwAUI.Platform.FilePickerOptions
+        {
+            Title = "保存产物",
+            SuggestedFileName = art.FileName
+        });
+        if (result.Status != AwAUI.Platform.PickerStatus.Ok || result.Value is not { } file) return;
+
+        try
+        {
+            await using var stream = await file.OpenWriteAsync();
+            await Store.Api.DownloadArtifactToStreamAsync(art.Id, stream);
+
+            var savedPath = file.Path;
+            if (!string.IsNullOrWhiteSpace(savedPath))
+            {
+                Store.PostToUi(() =>
+                {
+                    var next = new Dictionary<string, string>(SavedPaths)
+                    {
+                        [art.Id] = savedPath
+                    };
+                    SavedPaths = next;
+                });
+            }
+
+            if (!string.IsNullOrWhiteSpace(savedPath) && Platform.Launcher.IsSupported)
+            {
+                Store.PostToUi(() => Store.Toasts.Show(new ToastOptions
+                {
+                    Title = "下载完成",
+                    Description = art.FileName,
+                    Tone = ToastTone.Success,
+                    DurationMs = 6000,
+                    ActionLabel = "打开目录",
+                    OnAction = () => _ = RevealPathAsync(savedPath)
+                }));
+            }
+            else
+            {
+                Store.NotifySuccess("下载完成", art.FileName);
+            }
+        }
+        catch (Exception ex)
+        {
+            Store.NotifyError("下载失败", ex.Message);
+        }
+    }
+}
