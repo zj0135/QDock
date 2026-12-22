@@ -21,7 +21,6 @@
     <PackageReference Include="AwAUI.Desktop.App" Version="0.3.0" />
     <PackageReference Include="AwAUI.Markup" Version="0.3.0" />
     <PackageReference Include="AwAUI.Tailwind" Version="0.3.0" />
-    <PackageReference Include="AwAUI.WebView.Desktop" Version="0.3.0" />
     <PackageReference Include="AwAUI.DevTools" Version="0.3.0" Condition="'$(Configuration)' == 'Debug'" />
 
     <PackageReference Include="AwAUI.Arc.Core" Version="0.3.0" />
@@ -43,8 +42,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="QDock.Desktop.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Content Include="Assets\log.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="Assets\novnc\**\*.*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

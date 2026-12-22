@@ -13,12 +13,10 @@ namespace QDock.Desktop.Services;
 
 /// <summary>
 /// 负责在桌面端启动时自动拉起本地 QDock.Api 子进程（也可通过 --api-url 接入外部后端），
-/// 注入临时随机 SessionToken 与自定义协议 Origin 白名单，并在退出时安全终止子进程。
+/// 注入临时随机 SessionToken，并在退出时安全终止子进程。
 /// </summary>
 public sealed class BackendHostService : IAsyncDisposable
 {
-    public const string CustomSchemeOrigin = "app://qdock";
-
     private readonly object _logLock = new();
     private readonly Queue<string> _recentLogs = new();
     private const int MaxLogLines = 80;
@@ -39,15 +37,6 @@ public sealed class BackendHostService : IAsyncDisposable
     }
 
     public event Action<string>? LogLineReceived;
-
-    public string[] AllowedWebViewOrigins { get; } =
-    [
-        CustomSchemeOrigin,
-        "https://app.qdock",
-        "http://app.qdock",
-        "http://qdock.localhost",
-        "https://qdock.localhost"
-    ];
 
     public IReadOnlyList<string> GetRecentLogs()
     {
@@ -93,10 +82,6 @@ public sealed class BackendHostService : IAsyncDisposable
             ["DOTNET_URLS"] = BaseUrl,
             ["QDock__SessionToken"] = SessionToken
         };
-        for (int i = 0; i < AllowedWebViewOrigins.Length; i++)
-        {
-            env[$"QDock__AllowedOrigins__{i}"] = AllowedWebViewOrigins[i];
-        }
 
         AppendLog($"正在自动拉起后端 ({launchTarget.Description}) -> {BaseUrl}");
 

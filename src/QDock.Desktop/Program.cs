@@ -8,7 +8,6 @@ using AwAUI.Graphics;
 using AwAUI.Imaging;
 using AwAUI.Platform;
 using AwAUI.UI;
-using AwAUI.WebView.Desktop;
 using QDock.Desktop.Services;
 
 namespace QDock.Desktop;
@@ -28,7 +27,6 @@ internal static class Program
         };
 
         var builder = AwAppBuilder.Create()
-            .UseWebView(wv => wv.RegisterCustomScheme("app", new NoVncResourceHandler()))
 #if DEBUG
             .UseDevToolsPanel()
 #endif
