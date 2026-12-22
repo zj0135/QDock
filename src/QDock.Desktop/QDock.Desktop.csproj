@@ -17,20 +17,20 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- AwAUI 与 AwA.Arc 0.3.0 对齐锁定版本 -->
-    <PackageReference Include="AwAUI.Desktop.App" Version="0.3.0" />
-    <PackageReference Include="AwAUI.Markup" Version="0.3.0" />
-    <PackageReference Include="AwAUI.Tailwind" Version="0.3.0" />
-    <PackageReference Include="AwAUI.DevTools" Version="0.3.0" Condition="'$(Configuration)' == 'Debug'" />
+    <!-- AwAUI 0.3.6 与 AwA.Arc 0.3.3 对齐锁定版本 -->
+    <PackageReference Include="AwAUI.Desktop.App" Version="0.3.6" />
+    <PackageReference Include="AwAUI.Markup" Version="0.3.6" />
+    <PackageReference Include="AwAUI.Tailwind" Version="0.3.6" />
+    <PackageReference Include="AwAUI.DevTools" Version="0.3.6" Condition="'$(Configuration)' == 'Debug'" />
 
-    <PackageReference Include="AwAUI.Arc.Core" Version="0.3.0" />
-    <PackageReference Include="AwAUI.Arc.Primitives" Version="0.3.0" />
-    <PackageReference Include="AwAUI.Arc.Fonts" Version="0.3.0" />
-    <PackageReference Include="AwAUI.Arc.Terminal" Version="0.3.0" />
-    <PackageReference Include="AwAUI.Arc.Tables" Version="0.3.0" />
-    <PackageReference Include="AwAUI.Arc.Charts" Version="0.3.0" />
-    <PackageReference Include="AwAUI.Arc.Editor.Controls" Version="0.3.0" />
-    <PackageReference Include="AwAUI.Arc.Monarch" Version="0.3.0" />
+    <PackageReference Include="AwAUI.Arc.Core" Version="0.3.3" />
+    <PackageReference Include="AwAUI.Arc.Primitives" Version="0.3.3" />
+    <PackageReference Include="AwAUI.Arc.Fonts" Version="0.3.3" />
+    <PackageReference Include="AwAUI.Arc.Terminal" Version="0.3.3" />
+    <PackageReference Include="AwAUI.Arc.Tables" Version="0.3.3" />
+    <PackageReference Include="AwAUI.Arc.Charts" Version="0.3.3" />
+    <PackageReference Include="AwAUI.Arc.Editor.Controls" Version="0.3.3" />
+    <PackageReference Include="AwAUI.Arc.Monarch" Version="0.3.3" />
 
     <!-- 后端进程托管与实时通信 -->
     <PackageReference Include="CliWrap" Version="3.*" />
