@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AwA.Arc.Terminal;
 using AwAUI.UI;
+using QDock.Desktop.Models;
 
 namespace QDock.Desktop.Services;
 
@@ -148,7 +149,8 @@ public sealed class TerminalSession : IDisposable
         }
         if (socket is null || socket.State != WebSocketState.Open) return;
 
-        var json = JsonSerializer.SerializeToUtf8Bytes(new { type = "resize", cols, rows });
+        var json = JsonSerializer.SerializeToUtf8Bytes(
+            TerminalResizeMessage.Create(cols, rows), QDockJsonContext.Default.TerminalResizeMessage);
         _ = SendFrameAsync(socket, json, WebSocketMessageType.Text, ct);
     }
 
@@ -168,7 +170,8 @@ public sealed class TerminalSession : IDisposable
             });
 
             // 连接建立后立即同步一次当前视口尺寸
-            var resizePayload = JsonSerializer.SerializeToUtf8Bytes(new { type = "resize", cols = _cols, rows = _rows });
+            var resizePayload = JsonSerializer.SerializeToUtf8Bytes(
+                TerminalResizeMessage.Create(_cols, _rows), QDockJsonContext.Default.TerminalResizeMessage);
             await SendFrameAsync(socket, resizePayload, WebSocketMessageType.Text, ct).ConfigureAwait(false);
 
             var pendingUtf8 = new byte[4];

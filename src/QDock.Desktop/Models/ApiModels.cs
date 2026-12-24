@@ -219,6 +219,12 @@ public sealed record HostMetricsUpdatedEvent(
     double MemUsedMb,
     double MemTotalMb);
 
+/// <summary>终端 WebSocket 的窗口尺寸同步消息（type="resize"）。</summary>
+public sealed record TerminalResizeMessage(string Type, int Cols, int Rows)
+{
+    public static TerminalResizeMessage Create(int cols, int rows) => new("resize", cols, rows);
+}
+
 public static class StatusDisplay
 {
     public static string Label(InstanceStatus status) => status switch

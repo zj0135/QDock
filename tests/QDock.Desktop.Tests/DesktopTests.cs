@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
 using System.Threading.Tasks;
 using AwA.Arc;
 using AwAUI;
@@ -91,6 +92,23 @@ public sealed class DesktopTests
             4);
         Assert.True(wasTrimmed);
         Assert.Equal(["2", "3", "4", "5"], capped);
+    }
+
+    [Fact]
+    public void QDockJsonContext_UsesCamelCaseAndCaseInsensitiveMatching()
+    {
+        var resize = JsonSerializer.SerializeToUtf8Bytes(
+            TerminalResizeMessage.Create(80, 24), QDockJsonContext.Default.TerminalResizeMessage);
+        Assert.Equal("{\"type\":\"resize\",\"cols\":80,\"rows\":24}", Encoding.UTF8.GetString(resize));
+
+        var health = JsonSerializer.Deserialize(
+            "{\"STATUS\":\"ok\",\"dataRoot\":\"/tmp\",\"docker\":{\"CONNECTED\":true,\"endpoint\":\"npipe\"}}",
+            QDockJsonContext.Default.HealthResponse);
+        Assert.NotNull(health);
+        Assert.Equal("ok", health.Status);
+        Assert.Equal("/tmp", health.DataRoot);
+        Assert.True(health.Docker.Connected);
+        Assert.Equal("npipe", health.Docker.Endpoint);
     }
 
     [Fact]

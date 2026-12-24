@@ -4,6 +4,7 @@ using System.IO;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using System.Threading;
 using System.Threading.Tasks;
 using QDock.Desktop.Models;
@@ -17,12 +18,6 @@ public sealed class QDockApiException(int statusCode, string message) : Exceptio
 
 public sealed class QDockApiClient : IDisposable
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-    };
-
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(60) };
     private readonly BackendHostService _host;
 
@@ -37,62 +32,67 @@ public sealed class QDockApiClient : IDisposable
     public void UpdateExternalToken(string token) => _host.UpdateSessionToken(token);
 
     public Task<HealthResponse> GetHealthAsync(CancellationToken ct = default) =>
-        SendAsync<HealthResponse>(HttpMethod.Get, "/api/health", null, ct);
+        SendAsync(HttpMethod.Get, "/api/health", QDockJsonContext.Default.HealthResponse, ct);
 
     public Task<List<ImageTemplateDto>> GetTemplatesAsync(string? arch = null, CancellationToken ct = default)
     {
         var query = string.IsNullOrWhiteSpace(arch) ? "" : $"?arch={Uri.EscapeDataString(arch)}";
-        return SendAsync<List<ImageTemplateDto>>(HttpMethod.Get, $"/api/templates{query}", null, ct);
+        return SendAsync(HttpMethod.Get, $"/api/templates{query}", QDockJsonContext.Default.ListImageTemplateDto, ct);
     }
 
     public Task<TemplateStatusResponse> GetTemplateStatusAsync(string id, CancellationToken ct = default) =>
-        SendAsync<TemplateStatusResponse>(HttpMethod.Get, $"/api/templates/{Uri.EscapeDataString(id)}/status", null, ct);
+        SendAsync(HttpMethod.Get, $"/api/templates/{Uri.EscapeDataString(id)}/status", QDockJsonContext.Default.TemplateStatusResponse, ct);
 
     public Task<TemplatePullAcceptedResponse> PullTemplateAsync(string id, CancellationToken ct = default) =>
-        SendAsync<TemplatePullAcceptedResponse>(HttpMethod.Post, $"/api/templates/{Uri.EscapeDataString(id)}/pull", null, ct);
+        SendAsync(HttpMethod.Post, $"/api/templates/{Uri.EscapeDataString(id)}/pull", QDockJsonContext.Default.TemplatePullAcceptedResponse, ct);
 
     public Task<List<InstanceDto>> GetInstancesAsync(CancellationToken ct = default) =>
-        SendAsync<List<InstanceDto>>(HttpMethod.Get, "/api/instances", null, ct);
+        SendAsync(HttpMethod.Get, "/api/instances", QDockJsonContext.Default.ListInstanceDto, ct);
 
     public Task<InstanceDto> CreateInstanceAsync(CreateInstanceRequest payload, CancellationToken ct = default) =>
-        SendAsync<InstanceDto>(HttpMethod.Post, "/api/instances", payload, ct);
+        SendAsync(HttpMethod.Post, "/api/instances", payload,
+            QDockJsonContext.Default.CreateInstanceRequest, QDockJsonContext.Default.InstanceDto, ct);
 
     public Task<InstanceDto> StartInstanceAsync(string id, CancellationToken ct = default) =>
-        SendAsync<InstanceDto>(HttpMethod.Post, $"/api/instances/{Uri.EscapeDataString(id)}/start", null, ct);
+        SendAsync(HttpMethod.Post, $"/api/instances/{Uri.EscapeDataString(id)}/start", QDockJsonContext.Default.InstanceDto, ct);
 
     public Task<InstanceDto> StopInstanceAsync(string id, bool force = false, CancellationToken ct = default) =>
-        SendAsync<InstanceDto>(HttpMethod.Post, $"/api/instances/{Uri.EscapeDataString(id)}/stop?force={force.ToString().ToLowerInvariant()}", null, ct);
+        SendAsync(HttpMethod.Post, $"/api/instances/{Uri.EscapeDataString(id)}/stop?force={force.ToString().ToLowerInvariant()}",
+            QDockJsonContext.Default.InstanceDto, ct);
 
     public Task DestroyInstanceAsync(string id, CancellationToken ct = default) =>
         SendNoContentAsync(HttpMethod.Delete, $"/api/instances/{Uri.EscapeDataString(id)}", ct);
 
     public Task<List<InstanceSnapshotDto>> GetSnapshotsAsync(string instanceId, CancellationToken ct = default) =>
-        SendAsync<List<InstanceSnapshotDto>>(HttpMethod.Get, $"/api/instances/{Uri.EscapeDataString(instanceId)}/snapshots", null, ct);
+        SendAsync(HttpMethod.Get, $"/api/instances/{Uri.EscapeDataString(instanceId)}/snapshots",
+            QDockJsonContext.Default.ListInstanceSnapshotDto, ct);
 
     public Task<InstanceSnapshotDto> CreateSnapshotAsync(string instanceId, CreateSnapshotRequest payload, CancellationToken ct = default) =>
-        SendAsync<InstanceSnapshotDto>(HttpMethod.Post, $"/api/instances/{Uri.EscapeDataString(instanceId)}/snapshots", payload, ct);
+        SendAsync(HttpMethod.Post, $"/api/instances/{Uri.EscapeDataString(instanceId)}/snapshots", payload,
+            QDockJsonContext.Default.CreateSnapshotRequest, QDockJsonContext.Default.InstanceSnapshotDto, ct);
 
     public Task<RollbackSnapshotResponse> RollbackSnapshotAsync(string instanceId, string snapshotName, CancellationToken ct = default) =>
-        SendAsync<RollbackSnapshotResponse>(
+        SendAsync(
             HttpMethod.Post,
             $"/api/instances/{Uri.EscapeDataString(instanceId)}/snapshots/{Uri.EscapeDataString(snapshotName)}/rollback",
-            null,
+            QDockJsonContext.Default.RollbackSnapshotResponse,
             ct);
 
     public Task<ResetInstanceResponse> ResetInstanceAsync(string instanceId, CancellationToken ct = default) =>
-        SendAsync<ResetInstanceResponse>(HttpMethod.Post, $"/api/instances/{Uri.EscapeDataString(instanceId)}/reset", null, ct);
+        SendAsync(HttpMethod.Post, $"/api/instances/{Uri.EscapeDataString(instanceId)}/reset", QDockJsonContext.Default.ResetInstanceResponse, ct);
 
     public Task<List<BuildJobDto>> GetBuildsAsync(CancellationToken ct = default) =>
-        SendAsync<List<BuildJobDto>>(HttpMethod.Get, "/api/builds", null, ct);
+        SendAsync(HttpMethod.Get, "/api/builds", QDockJsonContext.Default.ListBuildJobDto, ct);
 
     public Task<BuildJobDto> GetBuildAsync(string id, CancellationToken ct = default) =>
-        SendAsync<BuildJobDto>(HttpMethod.Get, $"/api/builds/{Uri.EscapeDataString(id)}", null, ct);
+        SendAsync(HttpMethod.Get, $"/api/builds/{Uri.EscapeDataString(id)}", QDockJsonContext.Default.BuildJobDto, ct);
 
     public Task<BuildJobDto> CreateBuildAsync(CreateBuildJobRequest payload, CancellationToken ct = default) =>
-        SendAsync<BuildJobDto>(HttpMethod.Post, "/api/builds", payload, ct);
+        SendAsync(HttpMethod.Post, "/api/builds", payload,
+            QDockJsonContext.Default.CreateBuildJobRequest, QDockJsonContext.Default.BuildJobDto, ct);
 
     public Task<BuildLogsResponse> GetBuildLogsAsync(string id, int tail = 2000, CancellationToken ct = default) =>
-        SendAsync<BuildLogsResponse>(HttpMethod.Get, $"/api/builds/{Uri.EscapeDataString(id)}/logs?tail={tail}", null, ct);
+        SendAsync(HttpMethod.Get, $"/api/builds/{Uri.EscapeDataString(id)}/logs?tail={tail}", QDockJsonContext.Default.BuildLogsResponse, ct);
 
     public Task CancelBuildAsync(string id, CancellationToken ct = default) =>
         SendNoContentAsync(HttpMethod.Post, $"/api/builds/{Uri.EscapeDataString(id)}/cancel", ct);
@@ -103,12 +103,12 @@ public sealed class QDockApiClient : IDisposable
         if (!string.IsNullOrWhiteSpace(arch)) query.Add($"arch={Uri.EscapeDataString(arch.Trim())}");
         if (!string.IsNullOrWhiteSpace(buildJobId)) query.Add($"buildJobId={Uri.EscapeDataString(buildJobId.Trim())}");
         var suffix = query.Count > 0 ? "?" + string.Join('&', query) : "";
-        return SendAsync<List<ArtifactDto>>(HttpMethod.Get, $"/api/artifacts{suffix}", null, ct);
+        return SendAsync(HttpMethod.Get, $"/api/artifacts{suffix}", QDockJsonContext.Default.ListArtifactDto, ct);
     }
 
     public async Task DownloadArtifactToStreamAsync(string artifactId, Stream destination, CancellationToken ct = default)
     {
-        using var req = CreateRequest(HttpMethod.Get, $"/api/artifacts/{Uri.EscapeDataString(artifactId)}/download", null);
+        using var req = CreateRequest<object?>(HttpMethod.Get, $"/api/artifacts/{Uri.EscapeDataString(artifactId)}/download", null, null);
         using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
         await using var source = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -130,32 +130,39 @@ public sealed class QDockApiClient : IDisposable
         return builder.Uri;
     }
 
-    private HttpRequestMessage CreateRequest(HttpMethod method, string relativePath, object? body)
+    private HttpRequestMessage CreateRequest<TBody>(
+        HttpMethod method, string relativePath, TBody body, JsonTypeInfo<TBody>? bodyInfo)
     {
         var req = new HttpRequestMessage(method, $"{_host.BaseUrl}{relativePath}");
         if (!string.IsNullOrWhiteSpace(_host.SessionToken))
         {
             req.Headers.TryAddWithoutValidation("X-QDock-Token", _host.SessionToken);
         }
-        if (body is not null)
+        if (bodyInfo is not null)
         {
-            req.Content = JsonContent.Create(body, options: JsonOptions);
+            req.Content = JsonContent.Create(body, bodyInfo);
         }
         return req;
     }
 
-    private async Task<T> SendAsync<T>(HttpMethod method, string relativePath, object? body, CancellationToken ct)
+    private Task<TResponse> SendAsync<TResponse>(
+        HttpMethod method, string relativePath, JsonTypeInfo<TResponse> responseInfo, CancellationToken ct) =>
+        SendAsync<TResponse, object?>(method, relativePath, null, null, responseInfo, ct);
+
+    private async Task<TResponse> SendAsync<TResponse, TBody>(
+        HttpMethod method, string relativePath, TBody body,
+        JsonTypeInfo<TBody>? bodyInfo, JsonTypeInfo<TResponse> responseInfo, CancellationToken ct)
     {
-        using var req = CreateRequest(method, relativePath, body);
+        using var req = CreateRequest(method, relativePath, body, bodyInfo);
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
-        var result = await resp.Content.ReadFromJsonAsync<T>(JsonOptions, ct).ConfigureAwait(false);
+        var result = await resp.Content.ReadFromJsonAsync(responseInfo, ct).ConfigureAwait(false);
         return result ?? throw new InvalidOperationException($"响应体为空: {relativePath}");
     }
 
     private async Task SendNoContentAsync(HttpMethod method, string relativePath, CancellationToken ct)
     {
-        using var req = CreateRequest(method, relativePath, null);
+        using var req = CreateRequest<object?>(method, relativePath, null, null);
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
     }
